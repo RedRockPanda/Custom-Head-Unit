@@ -99,7 +99,7 @@ input[type=checkbox]{width:24px;height:24px;accent-color:var(--amber);flex:none}
 .b.big{flex:1;min-height:64px;font-size:28px}
 [hidden]{display:none!important}
 a:focus-visible,button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid var(--text);outline-offset:2px}
-@media (max-width:760px),(orientation:portrait){body{overflow:auto}.dash{grid-template-columns:1fr;grid-template-rows:none;grid-template-areas:none;height:auto}.w{grid-area:auto!important;height:70vh}.strip{grid-area:auto!important;flex-direction:row;height:64px}.cr{grid-template-columns:1fr}}
+body.narrow .strip{flex-direction:row;overflow-x:auto;overflow-y:hidden}body.narrow .ic{flex:1 0 64px}body.narrow .cr{grid-template-columns:1fr}body.narrow .tabs{padding-right:58px}
 </style>
 </head>
 <body>
@@ -109,7 +109,7 @@ a:focus-visible,button:focus-visible,select:focus-visible,input:focus-visible{ou
   <section class="w" id="w-i3" aria-label="Info"><div class="tw" id="info-i3" role="button" tabindex="0" aria-label="Tap for next info"></div></section>
   <section class="w" id="w-i4" aria-label="Info"><div class="tw" id="info-i4" role="button" tabindex="0" aria-label="Tap for next info"></div></section>
   <section class="w" id="w-media" aria-label="Media"><div class="mw" id="mwrap"></div></section>
-  <section class="w" id="w-map" aria-label="Map"><iframe class="fill" id="mapf" title="Map" src="https://www.openstreetmap.org/export/embed.html?bbox=144.9131%2C-37.8436%2C145.0131%2C-37.7836&layer=mapnik&marker=-37.8136%2C144.9631"></iframe></section>
+  <section class="w" id="w-map" aria-label="Map"><iframe class="fill" id="mapf" title="Map" allow="geolocation" src="https://www.openstreetmap.org/export/embed.html?bbox=144.9131%2C-37.8436%2C145.0131%2C-37.7836&layer=mapnik&marker=-37.8136%2C144.9631"></iframe></section>
   <section class="w" id="w-radar" aria-label="Weather radar"><iframe class="fill" id="radf" title="Weather radar" src="https://embed.windy.com/embed2.html?lat=-37.81&lon=144.96&zoom=7&overlay=radar&product=radar&marker=true&calendar=now&type=map&location=coordinates&metricWind=km%2Fh&metricTemp=%C2%B0C" loading="lazy"></iframe></section>
   <section class="w" id="w-apps" aria-label="Apps">
     <div class="apps">
@@ -154,12 +154,12 @@ a:focus-visible,button:focus-visible,select:focus-visible,input:focus-visible{ou
   },ICN=Object.keys(ICONS);
   var CAT=[['Android Auto','com.google.android.projection.gearhead'],['Apple Music','com.apple.android.music'],['Calculator (Samsung)','com.sec.android.app.popupcalculator'],['Calendar (Google)','com.google.android.calendar'],['Calendar (Samsung)','com.samsung.android.calendar'],['Camera (Samsung)','com.sec.android.app.camera'],['Chrome','com.android.chrome'],['Claude','com.anthropic.claude'],['Clock (Samsung)','com.sec.android.app.clockpackage'],['Contacts (Google)','com.google.android.contacts'],['Contacts (Samsung)','com.samsung.android.app.contacts'],['Deezer','deezer.android.app'],['Facebook','com.facebook.katana'],['Files (Samsung My Files)','com.sec.android.app.myfiles'],['Gallery (Samsung)','com.sec.android.gallery3d'],['Gmail','com.google.android.gm'],['Google Drive','com.google.android.apps.docs'],['Google Maps','com.google.android.apps.maps'],['Google Photos','com.google.android.apps.photos'],['Messages (Google)','com.google.android.apps.messaging'],['Messages (Samsung)','com.samsung.android.messaging'],['Messenger','com.facebook.orca'],['Netflix','com.netflix.mediaclient'],['Phone (Samsung)','com.samsung.android.dialer'],['Play Store','com.android.vending'],['Proton Mail','ch.protonmail.android'],['Samsung Internet','com.sec.android.app.sbrowser'],['Settings','com.android.settings'],['SmartTube','com.teamsmart.videomanager.tv'],['Spotify','com.spotify.music'],['Waze','com.waze'],['Weather (Samsung)','com.sec.android.daemonapp'],['WhatsApp','com.whatsapp'],['YouTube','com.google.android.youtube'],['YouTube Music','com.google.android.apps.youtube.music']];
   var CLAUDE='intent://#Intent;package=com.anthropic.claude;S.browser_fallback_url=https%3A%2F%2Fclaude.ai;end';
-  var VER='Alpha 3.0',APP=!!window.Android,LUX=-1,NAVP='',NAVN='';
+  var VER='Alpha 3.1',APP=!!window.Android,LUX=-1,NAVP='',NAVN='';
   var DS={lw:32,th:28,gap:10,rad:16,bw:[1,1,1,1,1,1,1,1],bo:100,thm:'#ffb347',lnk:true,bc:'#2a2f3b',sep:false,isw:'thin',
     mode:'auto',asrc:'sun',nt0:'19:30',nt1:'06:00',bday:100,bnight:60,
     ff:'Barlow',ffb:'Barlow Condensed',fsz:100,fc:'',fb:false,fi:false,
-    follow:true,wake:false,awake:true,tbw:62,tbl:false,tbfs:11,lockon:false,lockspd:10,dock:false,lux:20,rcc:'AU',msrc:'osm',navpkg:'com.waze',navname:'Waze',
-    tbi:[{id:'waze',n:'Waze',a:'win',v:'com.waze',pos:'M',ic:'pin'},{id:'phone',n:'Phone',a:'win',v:'com.samsung.android.dialer',pos:'M',ic:'phone'},{id:'text',n:'Text',a:'win',v:'com.samsung.android.messaging',pos:'M',ic:'chat'},{id:'claude',n:'Claude',a:'claude',v:'',ic:'spark'},{id:'apps',n:'Apps',a:'focus',v:'apps',ic:'grid'},{id:'mode',n:'Mode',a:'mode',v:'',ic:'sun'},{id:'full',n:'Full',a:'full',v:'',ic:'full'},{id:'set',n:'Settings',a:'settings',v:'',ic:'sliders'}],
+    follow:true,wake:false,awake:true,tbw:62,tbl:false,tbfs:11,lockon:false,lockspd:10,dock:false,lux:20,rcc:'AU',msrc:'osm',navpkg:'com.waze',navname:'Waze',m3:false,
+    tbi:[{id:'waze',n:'Waze',a:'win',v:'com.waze',pos:'M',ic:'pin'},{id:'phone',n:'Phone',a:'win',v:'com.samsung.android.dialer',pos:'M',ic:'phone'},{id:'text',n:'Text',a:'win',v:'com.samsung.android.messaging',pos:'M',ic:'chat'},{id:'spotify',n:'Spotify',a:'win',v:'com.spotify.music',pos:'M',ic:'music'},{id:'claude',n:'Claude',a:'claude',v:'',ic:'spark'},{id:'apps',n:'Apps',a:'focus',v:'apps',ic:'grid'},{id:'mode',n:'Mode',a:'mode',v:'',ic:'sun'},{id:'full',n:'Full',a:'full',v:'',ic:'full'},{id:'set',n:'Settings',a:'settings',v:'',ic:'sliders'}],
     mb:[{k:'spotify',n:'Spotify',v:'https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M',ic:'music'},{k:'radio',n:'Radio',v:'',ic:'radio'},{k:'now',n:'Now playing',v:'',ic:'music'}],
     st:'Nova 100\nKIIS 101.1\nGold 104.3\nTriple M Melbourne\nTriple J\nFox FM Melbourne',
     sp:[[['time','weather'],['speed'],['heading'],['trip'],['date']],[['speed'],['compass'],['sun']],[['weather'],['date']],[['trip'],['battery']],[['time'],['weather']],[['time'],['weather']],[['time'],['weather']],[['time'],['weather']]]};
@@ -177,7 +177,8 @@ a:focus-visible,button:focus-visible,select:focus-visible,input:focus-visible{ou
       if(x.id==='text'&&x.a==='open'&&x.v==='sms:'){x.a='win';x.v='com.samsung.android.messaging';x.pos='M';}
       if(x.id==='claude'&&x.a==='open'){x.a='claude';x.v='';}
     });
-    if(!SET.tbi.some(function(x){return x.a==='settings';}))SET.tbi.push(copy(DS.tbi[7]));
+    if(!SET.m3){SET.m3=true;if(!SET.tbi.some(function(x){return x.id==='spotify';})){var ai=SET.tbi.findIndex(function(x){return x.id==='apps';});SET.tbi.splice(ai>-1?ai:SET.tbi.length,0,{id:'spotify',n:'Spotify',a:'win',v:'com.spotify.music',pos:'M',ic:'music'});}}
+    if(!SET.tbi.some(function(x){return x.a==='settings';}))SET.tbi.push(copy(DS.tbi.filter(function(x){return x.a==='settings';})[0]));
   }
   fix();
   function saveS(){try{localStorage.setItem('dash.set2',JSON.stringify(SET));}catch(e){}}
@@ -213,7 +214,7 @@ a:focus-visible,button:focus-visible,select:focus-visible,input:focus-visible{ou
     if(SET.fc)bs.setProperty('--text',SET.fc);else bs.removeProperty('--text');
   }
   var isUrl=function(t){return /^[a-z][a-z0-9+.-]*:/i.test(t);};
-  function hrefOf(v){v=(v||'').trim();return isUrl(v)?v:(v?'intent://#Intent;package='+v+';end':'#');}
+  function hrefOf(v){v=(v||'').trim();return isUrl(v)?v:(v?'intent://#Intent;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;package='+v+';end':'#');}
   function iconEl(it){
     var g=mk('span','g');
     if(it.img){var im=document.createElement('img');im.src=it.img;im.alt='';g.appendChild(im);}
@@ -225,7 +226,14 @@ a:focus-visible,button:focus-visible,select:focus-visible,input:focus-visible{ou
   function apply(){
     document.body.classList.toggle('focus',!!focus);if(!focus)NAVP='';
     var dh=$('dash').style,N=lay.length,cols,rows,areas,tw=SET.tbw+'px',TL=SET.tbl;
-    if(window.matchMedia('(max-width:760px),(orientation:portrait)').matches){dh.gridTemplateColumns=dh.gridTemplateRows=dh.gridTemplateAreas='';}
+    var narrow=window.matchMedia('(max-width:900px)').matches,vis=[];
+    document.body.classList.toggle('narrow',narrow);
+    if(narrow){
+      vis=focus?[focus]:lay.filter(function(x){return x!=='map'&&x!=='navwin';});
+      dh.gridTemplateColumns='1fr';
+      dh.gridTemplateRows=vis.map(function(x){return /^i\d$/.test(x)?'minmax(0,.7fr)':'minmax(0,1.3fr)';}).concat(['76px']).join(' ');
+      dh.gridTemplateAreas=vis.map(function(x,k){return '"v'+k+'"';}).concat(['"st"']).join(' ');
+    }
     else{
       if(focus){cols='minmax(200px,26%) 1fr';rows='minmax(0,1fr)';areas=['L F'];}
       else if(N===3){cols='minmax(260px,'+SET.lw+'%) 1fr';rows='minmax(0,'+SET.th+'fr) minmax(0,'+(100-SET.th)+'fr)';areas=['s1 s3','s2 s3'];}
@@ -238,7 +246,8 @@ a:focus-visible,button:focus-visible,select:focus-visible,input:focus-visible{ou
     $('strip').style.gridArea='st';
     ALL.forEach(function(i){
       var slot=lay.indexOf(i),area=null;
-      if(focus){if(i==='map')area='L';else if(i===focus)area='F';}
+      if(narrow){var vk=vis.indexOf(i);area=vk>-1?'v'+vk:null;}
+      else if(focus){if(i==='map')area='L';else if(i===focus)area='F';}
       else if(slot>-1)area='s'+(slot+1);
       W[i].hidden=!area;if(area)W[i].style.gridArea=area;
       W[i].style.borderWidth=(SET.bw[slot>-1?slot:2]||0)+'px';
@@ -285,7 +294,7 @@ a:focus-visible,button:focus-visible,select:focus-visible,input:focus-visible{ou
     else if(it.a==='win'){
       var pk=pkgOf(it),pz=it.pos||'M';
       if(!APP){window.location.href=hrefOf(it.v);return;}
-      if(pz==='M'){NAVP=pk;NAVN=it.n;focus='navwin';apply();setTimeout(openNav,450);}
+      if(pz==='M'){var sp=false;try{sp=Android.inSplit();}catch(e){}if(sp){var ok2=false;try{ok2=Android.launchAdjacent(pk);}catch(e){}if(!ok2)toast('App not found. Pick it in Settings, then Taskbar');}else{NAVP=pk;NAVN=it.n;focus='navwin';apply();setTimeout(openNav,450);}}
       else{var ok=false;try{ok=Android.launchWin(pk,pz);}catch(e){}if(!ok)toast('App not found. Pick it in Settings, then Taskbar');}
     }
     else if(it.a==='settings'){if(SET.lockon&&S.speed!=null&&S.speed*3.6>SET.lockspd&&focus!=='settings'){toast('Settings locked while moving');return;}toggleFocus('settings');}
