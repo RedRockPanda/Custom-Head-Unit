@@ -1,6 +1,883 @@
 # Run by the GitHub workflow: writes the Android project into ./android and copies index.html into it.
+# v3.2: when the dashboard regains focus it re-raises every app window that was opened with launchRect/launchWin,
+# so floating Waze/Spotify/Phone windows no longer get buried when you tap the dashboard.
 import os, shutil
-FILES = {'build.gradle': "plugins {\n    id 'com.android.application' version '8.5.2' apply false\n}\n", 'gradle.properties': 'org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8\nandroid.nonTransitiveRClass=true\n', 'settings.gradle': 'pluginManagement {\n    repositories {\n        google()\n        mavenCentral()\n        gradlePluginPortal()\n    }\n}\ndependencyResolutionManagement {\n    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)\n    repositories {\n        google()\n        mavenCentral()\n    }\n}\nrootProject.name = "CustomHeadUnit"\ninclude \':app\'\n', 'app/build.gradle': "plugins {\n    id 'com.android.application'\n}\nandroid {\n    namespace 'com.customheadunit.app'\n    compileSdk 34\n    defaultConfig {\n        applicationId 'com.customheadunit.app'\n        minSdk 26\n        targetSdk 34\n        versionCode 4\n        versionName '3.1-alpha'\n    }\n    compileOptions {\n        sourceCompatibility JavaVersion.VERSION_17\n        targetCompatibility JavaVersion.VERSION_17\n    }\n    buildTypes {\n        release {\n            minifyEnabled false\n        }\n    }\n}\n", 'app/src/main/AndroidManifest.xml': '<?xml version="1.0" encoding="utf-8"?>\n<manifest xmlns:android="http://schemas.android.com/apk/res/android">\n    <uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />\n    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />\n    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n\n    <queries>\n        <intent>\n            <action android:name="android.intent.action.MAIN" />\n            <category android:name="android.intent.category.LAUNCHER" />\n        </intent>\n    </queries>\n\n    <application\n        android:allowBackup="false"\n        android:icon="@drawable/ic_launcher"\n        android:label="Custom Head Unit"\n        android:theme="@style/AppTheme"\n        android:usesCleartextTraffic="true">\n\n        <activity\n            android:name=".MainActivity"\n            android:exported="true"\n            android:launchMode="singleTask"\n            android:resizeableActivity="true"\n            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode">\n            <intent-filter>\n                <action android:name="android.intent.action.MAIN" />\n                <category android:name="android.intent.category.LAUNCHER" />\n            </intent-filter>\n        </activity>\n\n        <service\n            android:name=".OverlayService"\n            android:exported="false"\n            android:foregroundServiceType="specialUse">\n            <property\n                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"\n                android:value="Floating app dock shown over other apps" />\n        </service>\n\n        <service\n            android:name=".MediaListener"\n            android:exported="true"\n            android:label="Custom Head Unit"\n            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">\n            <intent-filter>\n                <action android:name="android.service.notification.NotificationListenerService" />\n            </intent-filter>\n        </service>\n    </application>\n</manifest>\n', 'app/src/main/java/com/customheadunit/app/MediaListener.java': 'package com.customheadunit.app;\n\nimport android.service.notification.NotificationListenerService;\n\npublic class MediaListener extends NotificationListenerService {\n}\n', 'app/src/main/java/com/customheadunit/app/MainActivity.java': 'package com.customheadunit.app;\n\nimport android.Manifest;\nimport android.app.Activity;\nimport android.app.ActivityOptions;\nimport android.content.ComponentName;\nimport android.content.Context;\nimport android.content.Intent;\nimport android.content.pm.PackageManager;\nimport android.content.pm.ResolveInfo;\nimport android.graphics.Color;\nimport android.graphics.Rect;\nimport android.hardware.Sensor;\nimport android.hardware.SensorEvent;\nimport android.hardware.SensorEventListener;\nimport android.hardware.SensorManager;\nimport android.media.AudioManager;\nimport android.media.MediaMetadata;\nimport android.media.session.MediaController;\nimport android.media.session.MediaSessionManager;\nimport android.media.session.PlaybackState;\nimport android.net.Uri;\nimport android.os.Build;\nimport android.os.Bundle;\nimport android.provider.Settings;\nimport android.util.DisplayMetrics;\nimport android.view.View;\nimport android.view.WindowManager;\nimport android.webkit.GeolocationPermissions;\nimport android.webkit.JavascriptInterface;\nimport android.webkit.ValueCallback;\nimport android.webkit.WebChromeClient;\nimport android.webkit.WebResourceRequest;\nimport android.webkit.WebSettings;\nimport android.webkit.WebView;\nimport android.webkit.WebViewClient;\nimport org.json.JSONArray;\nimport org.json.JSONObject;\nimport java.util.ArrayList;\nimport java.util.Collections;\nimport java.util.Comparator;\nimport java.util.HashSet;\nimport java.util.List;\nimport java.util.Set;\n\npublic class MainActivity extends Activity {\n    private WebView wv;\n    private SensorManager sm;\n    private Sensor lightSensor;\n    private volatile float lux = -1f;\n    private ValueCallback<Uri[]> chooser;\n    private static final int REQ_FILE = 11;\n    private static final int REQ_PERM = 12;\n\n    private final SensorEventListener lightListener = new SensorEventListener() {\n        @Override\n        public void onSensorChanged(SensorEvent e) {\n            lux = e.values[0];\n        }\n\n        @Override\n        public void onAccuracyChanged(Sensor s, int a) {\n        }\n    };\n\n    @Override\n    protected void onCreate(Bundle b) {\n        super.onCreate(b);\n        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);\n        wv = new WebView(this);\n        wv.setBackgroundColor(Color.parseColor("#0D0F14"));\n        setContentView(wv);\n\n        WebSettings s = wv.getSettings();\n        s.setJavaScriptEnabled(true);\n        s.setDomStorageEnabled(true);\n        s.setGeolocationEnabled(true);\n        s.setMediaPlaybackRequiresUserGesture(false);\n        s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);\n        s.setAllowFileAccess(true);\n\n        android.webkit.CookieManager cm = android.webkit.CookieManager.getInstance();\n        cm.setAcceptCookie(true);\n        cm.setAcceptThirdPartyCookies(wv, true);\n\n        wv.addJavascriptInterface(new Bridge(), "Android");\n\n        wv.setWebChromeClient(new WebChromeClient() {\n            @Override\n            public void onGeolocationPermissionsShowPrompt(String origin, GeolocationPermissions.Callback cb) {\n                cb.invoke(origin, true, false);\n            }\n\n            @Override\n            public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams p) {\n                if (chooser != null) {\n                    chooser.onReceiveValue(null);\n                }\n                chooser = cb;\n                try {\n                    startActivityForResult(p.createIntent(), REQ_FILE);\n                } catch (Exception e) {\n                    chooser = null;\n                    return false;\n                }\n                return true;\n            }\n        });\n\n        wv.setWebViewClient(new WebViewClient() {\n            @Override\n            public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {\n                if (!r.isForMainFrame()) {\n                    return false;\n                }\n                String u = r.getUrl().toString();\n                if (u.startsWith("file:")) {\n                    return false;\n                }\n                openExternal(u);\n                return true;\n            }\n        });\n\n        sm = (SensorManager) getSystemService(Context.SENSOR_SERVICE);\n        lightSensor = sm.getDefaultSensor(Sensor.TYPE_LIGHT);\n\n        List<String> need = new ArrayList<String>();\n        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {\n            need.add(Manifest.permission.ACCESS_FINE_LOCATION);\n        }\n        if (Build.VERSION.SDK_INT >= 33\n                && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {\n            need.add("android.permission.POST_NOTIFICATIONS");\n        }\n        if (!need.isEmpty()) {\n            requestPermissions(need.toArray(new String[0]), REQ_PERM);\n        }\n\n        wv.loadUrl("file:///android_asset/index.html");\n    }\n\n    @Override\n    protected void onResume() {\n        super.onResume();\n        wv.onResume();\n        if (lightSensor != null) {\n            sm.registerListener(lightListener, lightSensor, SensorManager.SENSOR_DELAY_NORMAL);\n        }\n    }\n\n    @Override\n    protected void onPause() {\n        if (lightSensor != null) {\n            sm.unregisterListener(lightListener);\n        }\n        super.onPause();\n    }\n\n    @Override\n    public void onWindowFocusChanged(boolean hasFocus) {\n        super.onWindowFocusChanged(hasFocus);\n        if (hasFocus) {\n            getWindow().getDecorView().setSystemUiVisibility(\n                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY\n                            | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION\n                            | View.SYSTEM_UI_FLAG_FULLSCREEN\n                            | View.SYSTEM_UI_FLAG_LAYOUT_STABLE\n                            | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION\n                            | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN);\n        }\n    }\n\n    @Override\n    protected void onActivityResult(int req, int res, Intent data) {\n        if (req == REQ_FILE && chooser != null) {\n            chooser.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(res, data));\n            chooser = null;\n            return;\n        }\n        super.onActivityResult(req, res, data);\n    }\n\n    @Override\n    public void onBackPressed() {\n        moveTaskToBack(true);\n    }\n\n    private static String nz(String s) {\n        return s == null ? "" : s;\n    }\n\n    private void openExternal(String u) {\n        Intent in = null;\n        try {\n            if (u.startsWith("intent:")) {\n                in = Intent.parseUri(u, Intent.URI_INTENT_SCHEME);\n            } else {\n                in = new Intent(Intent.ACTION_VIEW, Uri.parse(u));\n            }\n            in.addCategory(Intent.CATEGORY_BROWSABLE);\n            in.setComponent(null);\n            in.setSelector(null);\n            in.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);\n            String pk = in.getPackage();\n            Uri d = in.getData();\n            boolean noTarget = (d == null || d.getHost() == null || d.getHost().length() == 0);\n            if (pk != null && noTarget && (in.getAction() == null || Intent.ACTION_VIEW.equals(in.getAction()) || Intent.ACTION_MAIN.equals(in.getAction()))) {\n                Intent li = getPackageManager().getLaunchIntentForPackage(pk);\n                if (li != null) {\n                    li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);\n                    startActivity(li);\n                    return;\n                }\n            }\n            startActivity(in);\n        } catch (Exception e) {\n            try {\n                String fb = (in == null) ? null : in.getStringExtra("browser_fallback_url");\n                if (fb != null) {\n                    Intent f = new Intent(Intent.ACTION_VIEW, Uri.parse(fb));\n                    f.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);\n                    startActivity(f);\n                }\n            } catch (Exception e2) {\n            }\n        }\n    }\n\n    private boolean startPkg(final String pkg, final boolean windowed, final Rect bounds) {\n        try {\n            final Intent li = getPackageManager().getLaunchIntentForPackage(pkg);\n            if (li == null) {\n                return false;\n            }\n            li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);\n            runOnUiThread(new Runnable() {\n                @Override\n                public void run() {\n                    try {\n                        if (windowed) {\n                            li.addFlags(Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT);\n                            if (bounds != null) {\n                                ActivityOptions o = ActivityOptions.makeBasic();\n                                o.setLaunchBounds(bounds);\n                                startActivity(li, o.toBundle());\n                            } else {\n                                startActivity(li);\n                            }\n                        } else {\n                            startActivity(li);\n                        }\n                    } catch (Exception e) {\n                    }\n                }\n            });\n            return true;\n        } catch (Exception e) {\n            return false;\n        }\n    }\n\n    private MediaController pickSession() {\n        MediaSessionManager m = (MediaSessionManager) getSystemService(Context.MEDIA_SESSION_SERVICE);\n        List<MediaController> l = m.getActiveSessions(new ComponentName(this, MediaListener.class));\n        MediaController best = null;\n        for (MediaController c : l) {\n            PlaybackState st = c.getPlaybackState();\n            if (st != null && st.getState() == PlaybackState.STATE_PLAYING) {\n                return c;\n            }\n            if (best == null) {\n                best = c;\n            }\n        }\n        return best;\n    }\n\n    public class Bridge {\n        @JavascriptInterface\n        public String apps() {\n            try {\n                PackageManager pm = getPackageManager();\n                Intent i = new Intent(Intent.ACTION_MAIN);\n                i.addCategory(Intent.CATEGORY_LAUNCHER);\n                List<ResolveInfo> l = pm.queryIntentActivities(i, 0);\n                List<String[]> out = new ArrayList<String[]>();\n                Set<String> seen = new HashSet<String>();\n                for (ResolveInfo r : l) {\n                    String p = r.activityInfo.packageName;\n                    if (p.equals(getPackageName()) || !seen.add(p)) {\n                        continue;\n                    }\n                    out.add(new String[]{String.valueOf(r.loadLabel(pm)), p});\n                }\n                Collections.sort(out, new Comparator<String[]>() {\n                    @Override\n                    public int compare(String[] a, String[] b) {\n                        return a[0].compareToIgnoreCase(b[0]);\n                    }\n                });\n                JSONArray arr = new JSONArray();\n                for (String[] o : out) {\n                    JSONArray e = new JSONArray();\n                    e.put(o[0]);\n                    e.put(o[1]);\n                    arr.put(e);\n                }\n                return arr.toString();\n            } catch (Exception e) {\n                return "[]";\n            }\n        }\n\n        @JavascriptInterface\n        public boolean launch(String pkg) {\n            return startPkg(pkg, false, null);\n        }\n\n        @JavascriptInterface\n        public boolean launchWin(String pkg, String mode) {\n            DisplayMetrics d = getResources().getDisplayMetrics();\n            int w = d.widthPixels;\n            int h = d.heightPixels;\n            Rect r;\n            if ("L".equals(mode)) {\n                r = new Rect(0, 0, (int) (w * 0.32f), h);\n            } else if ("F".equals(mode)) {\n                r = new Rect((int) (w * 0.15f), (int) (h * 0.12f), (int) (w * 0.85f), (int) (h * 0.88f));\n            } else {\n                r = new Rect((int) (w * 0.32f), 0, w, h);\n            }\n            return startPkg(pkg, true, r);\n        }\n\n        @JavascriptInterface\n        public boolean inSplit() {\n            return isInMultiWindowMode();\n        }\n\n        @JavascriptInterface\n        public boolean launchAdjacent(String pkg) {\n            return startPkg(pkg, true, null);\n        }\n\n        @JavascriptInterface\n        public boolean launchRect(String pkg, int l, int t, int r, int b) {\n            float d = getResources().getDisplayMetrics().density;\n            Rect rc = new Rect(Math.round(l * d), Math.round(t * d), Math.round(r * d), Math.round(b * d));\n            return startPkg(pkg, true, rc);\n        }\n\n        @JavascriptInterface\n        public String assist() {\n            try {\n                Intent i = new Intent(Intent.ACTION_ASSIST);\n                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);\n                startActivity(i);\n                return "assist";\n            } catch (Exception e) {\n            }\n            try {\n                Intent li = getPackageManager().getLaunchIntentForPackage("com.anthropic.claude");\n                if (li != null) {\n                    li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);\n                    startActivity(li);\n                    return "app";\n                }\n            } catch (Exception e) {\n            }\n            return "none";\n        }\n\n        @JavascriptInterface\n        public String overlay(boolean on, String json) {\n            try {\n                Intent s = new Intent(MainActivity.this, OverlayService.class);\n                if (!on) {\n                    stopService(s);\n                    return "off";\n                }\n                if (!Settings.canDrawOverlays(MainActivity.this)) {\n                    return "perm";\n                }\n                s.putExtra("json", json);\n                startForegroundService(s);\n                return "on";\n            } catch (Exception e) {\n                return "err";\n            }\n        }\n\n        @JavascriptInterface\n        public void overlayPerm() {\n            try {\n                Intent p = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()));\n                p.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);\n                startActivity(p);\n            } catch (Exception e) {\n            }\n        }\n\n        @JavascriptInterface\n        public String media() {\n            JSONObject o = new JSONObject();\n            try {\n                MediaController c = pickSession();\n                o.put("ok", true);\n                if (c != null) {\n                    MediaMetadata md = c.getMetadata();\n                    PlaybackState st = c.getPlaybackState();\n                    o.put("title", md == null ? "" : nz(md.getString(MediaMetadata.METADATA_KEY_TITLE)));\n                    o.put("artist", md == null ? "" : nz(md.getString(MediaMetadata.METADATA_KEY_ARTIST)));\n                    o.put("app", c.getPackageName());\n                    o.put("playing", st != null && st.getState() == PlaybackState.STATE_PLAYING);\n                }\n            } catch (SecurityException e) {\n                try {\n                    o.put("ok", false);\n                } catch (Exception e2) {\n                }\n            } catch (Exception e) {\n            }\n            return o.toString();\n        }\n\n        @JavascriptInterface\n        public void mediaCmd(String cmd) {\n            try {\n                MediaController c = pickSession();\n                if (c == null) {\n                    return;\n                }\n                MediaController.TransportControls t = c.getTransportControls();\n                if ("next".equals(cmd)) {\n                    t.skipToNext();\n                } else if ("prev".equals(cmd)) {\n                    t.skipToPrevious();\n                } else if ("toggle".equals(cmd)) {\n                    PlaybackState st = c.getPlaybackState();\n                    if (st != null && st.getState() == PlaybackState.STATE_PLAYING) {\n                        t.pause();\n                    } else {\n                        t.play();\n                    }\n                }\n            } catch (Exception e) {\n            }\n        }\n\n        @JavascriptInterface\n        public void grantMedia() {\n            try {\n                Intent i = new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS);\n                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);\n                startActivity(i);\n            } catch (Exception e) {\n            }\n        }\n\n        @JavascriptInterface\n        public int getVol(int stream) {\n            try {\n                AudioManager a = (AudioManager) getSystemService(Context.AUDIO_SERVICE);\n                int mx = a.getStreamMaxVolume(stream);\n                return mx == 0 ? 0 : Math.round(100f * a.getStreamVolume(stream) / mx);\n            } catch (Exception e) {\n                return 0;\n            }\n        }\n\n        @JavascriptInterface\n        public void setVol(int stream, int pct) {\n            try {\n                AudioManager a = (AudioManager) getSystemService(Context.AUDIO_SERVICE);\n                int mx = a.getStreamMaxVolume(stream);\n                a.setStreamVolume(stream, Math.round(mx * pct / 100f), 0);\n            } catch (Exception e) {\n            }\n        }\n\n        @JavascriptInterface\n        public void setBrightness(final int pct) {\n            runOnUiThread(new Runnable() {\n                @Override\n                public void run() {\n                    WindowManager.LayoutParams lp = getWindow().getAttributes();\n                    lp.screenBrightness = Math.max(0.05f, Math.min(1f, pct / 100f));\n                    getWindow().setAttributes(lp);\n                }\n            });\n        }\n\n        @JavascriptInterface\n        public float lux() {\n            return lux;\n        }\n    }\n}\n', 'app/src/main/java/com/customheadunit/app/OverlayService.java': 'package com.customheadunit.app;\n\nimport android.app.Notification;\nimport android.app.NotificationChannel;\nimport android.app.NotificationManager;\nimport android.app.Service;\nimport android.content.Intent;\nimport android.content.pm.PackageManager;\nimport android.content.pm.ServiceInfo;\nimport android.graphics.PixelFormat;\nimport android.graphics.drawable.Drawable;\nimport android.graphics.drawable.GradientDrawable;\nimport android.os.Build;\nimport android.os.IBinder;\nimport android.view.Gravity;\nimport android.view.View;\nimport android.view.WindowManager;\nimport android.widget.LinearLayout;\nimport android.widget.TextView;\nimport org.json.JSONArray;\nimport org.json.JSONObject;\n\npublic class OverlayService extends Service {\n    private WindowManager wm;\n    private LinearLayout box;\n\n    @Override\n    public IBinder onBind(Intent i) {\n        return null;\n    }\n\n    @Override\n    public int onStartCommand(Intent i, int flags, int id) {\n        startFg();\n        String json = (i == null) ? null : i.getStringExtra("json");\n        build(json == null ? "[]" : json);\n        return START_NOT_STICKY;\n    }\n\n    private void startFg() {\n        String ch = "dock";\n        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);\n        nm.createNotificationChannel(new NotificationChannel(ch, "Dock", NotificationManager.IMPORTANCE_MIN));\n        Notification.Builder b = new Notification.Builder(this, ch);\n        b.setContentTitle("Custom Head Unit dock").setSmallIcon(R.drawable.ic_launcher).setOngoing(true);\n        Notification n = b.build();\n        if (Build.VERSION.SDK_INT >= 34) {\n            startForeground(7, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);\n        } else {\n            startForeground(7, n);\n        }\n    }\n\n    private int dp(int v) {\n        return (int) (v * getResources().getDisplayMetrics().density);\n    }\n\n    private TextView btn(String label, Drawable icon, int color) {\n        TextView t = new TextView(this);\n        t.setText(label);\n        t.setTextColor(color);\n        t.setTextSize(11f);\n        t.setGravity(Gravity.CENTER);\n        t.setPadding(dp(8), dp(8), dp(8), dp(8));\n        if (icon != null) {\n            icon.setBounds(0, 0, dp(40), dp(40));\n            t.setCompoundDrawables(null, icon, null, null);\n            t.setCompoundDrawablePadding(dp(2));\n        }\n        return t;\n    }\n\n    private void build(String json) {\n        if (wm == null) {\n            wm = (WindowManager) getSystemService(WINDOW_SERVICE);\n        }\n        if (box != null) {\n            try {\n                wm.removeView(box);\n            } catch (Exception e) {\n            }\n        }\n        box = new LinearLayout(this);\n        box.setOrientation(LinearLayout.VERTICAL);\n        box.setPadding(dp(6), dp(6), dp(6), dp(6));\n        GradientDrawable bg = new GradientDrawable();\n        bg.setColor(0xE6171A22);\n        bg.setCornerRadius(dp(18));\n        box.setBackground(bg);\n        final PackageManager pm = getPackageManager();\n\n        TextView home = btn("Dash", getDrawable(R.drawable.ic_launcher), 0xFFFFB347);\n        home.setOnClickListener(new View.OnClickListener() {\n            @Override\n            public void onClick(View v) {\n                Intent in = new Intent(OverlayService.this, MainActivity.class);\n                in.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);\n                startActivity(in);\n            }\n        });\n        box.addView(home);\n\n        try {\n            JSONArray a = new JSONArray(json);\n            for (int k = 0; k < a.length(); k++) {\n                JSONObject o = a.getJSONObject(k);\n                final String p = o.optString("p");\n                Drawable ic = null;\n                try {\n                    ic = pm.getApplicationIcon(p);\n                } catch (Exception e) {\n                }\n                TextView t = btn(o.optString("n"), ic, 0xFFF1E9DC);\n                t.setOnClickListener(new View.OnClickListener() {\n                    @Override\n                    public void onClick(View v) {\n                        try {\n                            Intent li = pm.getLaunchIntentForPackage(p);\n                            if (li != null) {\n                                li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);\n                                startActivity(li);\n                            }\n                        } catch (Exception e) {\n                        }\n                    }\n                });\n                box.addView(t);\n            }\n        } catch (Exception e) {\n        }\n\n        TextView x = btn("Close", null, 0xFF8D8A84);\n        x.setOnClickListener(new View.OnClickListener() {\n            @Override\n            public void onClick(View v) {\n                stopSelf();\n            }\n        });\n        box.addView(x);\n\n        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(\n                WindowManager.LayoutParams.WRAP_CONTENT,\n                WindowManager.LayoutParams.WRAP_CONTENT,\n                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,\n                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,\n                PixelFormat.TRANSLUCENT);\n        lp.gravity = Gravity.END | Gravity.CENTER_VERTICAL;\n        wm.addView(box, lp);\n    }\n\n    @Override\n    public void onDestroy() {\n        if (wm != null && box != null) {\n            try {\n                wm.removeView(box);\n            } catch (Exception e) {\n            }\n        }\n        box = null;\n        super.onDestroy();\n    }\n}\n', 'app/src/main/res/values/styles.xml': '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <style name="AppTheme" parent="android:Theme.DeviceDefault.NoActionBar">\n        <item name="android:windowBackground">#0D0F14</item>\n        <item name="android:statusBarColor">#0D0F14</item>\n        <item name="android:navigationBarColor">#0D0F14</item>\n    </style>\n</resources>\n', 'app/src/main/res/drawable/ic_launcher.xml': '<?xml version="1.0" encoding="utf-8"?>\n<vector xmlns:android="http://schemas.android.com/apk/res/android"\n    android:width="108dp"\n    android:height="108dp"\n    android:viewportWidth="108"\n    android:viewportHeight="108">\n    <path\n        android:fillColor="#0D0F14"\n        android:pathData="M0,0h108v108h-108z" />\n    <path\n        android:fillColor="#00000000"\n        android:strokeColor="#FFB347"\n        android:strokeWidth="8"\n        android:pathData="M54,54m-28,0a28,28 0 1,1 56,0a28,28 0 1,1 -56,0" />\n    <path\n        android:fillColor="#00000000"\n        android:strokeColor="#FFB347"\n        android:strokeWidth="8"\n        android:strokeLineCap="round"\n        android:pathData="M54,54L54,34M54,54L68,62" />\n</vector>\n'}
+
+FILES = {}
+
+FILES['build.gradle'] = r'''plugins {
+    id 'com.android.application' version '8.5.2' apply false
+}
+'''
+
+FILES['gradle.properties'] = r'''org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+android.nonTransitiveRClass=true
+'''
+
+FILES['settings.gradle'] = r'''pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+rootProject.name = "CustomHeadUnit"
+include ':app'
+'''
+
+FILES['app/build.gradle'] = r'''plugins {
+    id 'com.android.application'
+}
+android {
+    namespace 'com.customheadunit.app'
+    compileSdk 34
+    defaultConfig {
+        applicationId 'com.customheadunit.app'
+        minSdk 26
+        targetSdk 34
+        versionCode 5
+        versionName '3.2-alpha'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+    }
+}
+'''
+
+FILES['app/src/main/AndroidManifest.xml'] = r'''<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
+    <application
+        android:allowBackup="false"
+        android:icon="@drawable/ic_launcher"
+        android:label="Custom Head Unit"
+        android:theme="@style/AppTheme"
+        android:usesCleartextTraffic="true">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:resizeableActivity="true"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".OverlayService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Floating app dock shown over other apps" />
+        </service>
+
+        <service
+            android:name=".MediaListener"
+            android:exported="true"
+            android:label="Custom Head Unit"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+    </application>
+</manifest>
+'''
+
+FILES['app/src/main/java/com/customheadunit/app/MediaListener.java'] = r'''package com.customheadunit.app;
+
+import android.service.notification.NotificationListenerService;
+
+public class MediaListener extends NotificationListenerService {
+}
+'''
+
+FILES['app/src/main/java/com/customheadunit/app/MainActivity.java'] = r'''package com.customheadunit.app;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.ActivityOptions;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
+import android.graphics.Color;
+import android.graphics.Rect;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
+import android.media.AudioManager;
+import android.media.MediaMetadata;
+import android.media.session.MediaController;
+import android.media.session.MediaSessionManager;
+import android.media.session.PlaybackState;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.SystemClock;
+import android.provider.Settings;
+import android.util.DisplayMetrics;
+import android.view.View;
+import android.view.WindowManager;
+import android.webkit.GeolocationPermissions;
+import android.webkit.JavascriptInterface;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+
+public class MainActivity extends Activity {
+    private WebView wv;
+    private SensorManager sm;
+    private Sensor lightSensor;
+    private volatile float lux = -1f;
+    private ValueCallback<Uri[]> chooser;
+    private static final int REQ_FILE = 11;
+    private static final int REQ_PERM = 12;
+
+    // Windows opened with launchRect/launchWin, remembered so they can be brought back to the front.
+    private final Map<String, Rect> pinned = new ConcurrentHashMap<String, Rect>();
+    private volatile boolean keepTop = true;
+    private long lastRaise = 0;
+
+    private final SensorEventListener lightListener = new SensorEventListener() {
+        @Override
+        public void onSensorChanged(SensorEvent e) {
+            lux = e.values[0];
+        }
+
+        @Override
+        public void onAccuracyChanged(Sensor s, int a) {
+        }
+    };
+
+    @Override
+    protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        wv = new WebView(this);
+        wv.setBackgroundColor(Color.parseColor("#0D0F14"));
+        setContentView(wv);
+
+        WebSettings s = wv.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setDomStorageEnabled(true);
+        s.setGeolocationEnabled(true);
+        s.setMediaPlaybackRequiresUserGesture(false);
+        s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+        s.setAllowFileAccess(true);
+
+        android.webkit.CookieManager cm = android.webkit.CookieManager.getInstance();
+        cm.setAcceptCookie(true);
+        cm.setAcceptThirdPartyCookies(wv, true);
+
+        wv.addJavascriptInterface(new Bridge(), "Android");
+
+        wv.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onGeolocationPermissionsShowPrompt(String origin, GeolocationPermissions.Callback cb) {
+                cb.invoke(origin, true, false);
+            }
+
+            @Override
+            public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams p) {
+                if (chooser != null) {
+                    chooser.onReceiveValue(null);
+                }
+                chooser = cb;
+                try {
+                    startActivityForResult(p.createIntent(), REQ_FILE);
+                } catch (Exception e) {
+                    chooser = null;
+                    return false;
+                }
+                return true;
+            }
+        });
+
+        wv.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                if (!r.isForMainFrame()) {
+                    return false;
+                }
+                String u = r.getUrl().toString();
+                if (u.startsWith("file:")) {
+                    return false;
+                }
+                openExternal(u);
+                return true;
+            }
+        });
+
+        sm = (SensorManager) getSystemService(Context.SENSOR_SERVICE);
+        lightSensor = sm.getDefaultSensor(Sensor.TYPE_LIGHT);
+
+        List<String> need = new ArrayList<String>();
+        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            need.add(Manifest.permission.ACCESS_FINE_LOCATION);
+        }
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+            need.add("android.permission.POST_NOTIFICATIONS");
+        }
+        if (!need.isEmpty()) {
+            requestPermissions(need.toArray(new String[0]), REQ_PERM);
+        }
+
+        wv.loadUrl("file:///android_asset/index.html");
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        wv.onResume();
+        if (lightSensor != null) {
+            sm.registerListener(lightListener, lightSensor, SensorManager.SENSOR_DELAY_NORMAL);
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        if (lightSensor != null) {
+            sm.unregisterListener(lightListener);
+        }
+        super.onPause();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            getWindow().getDecorView().setSystemUiVisibility(
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                            | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                            | View.SYSTEM_UI_FLAG_FULLSCREEN
+                            | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                            | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                            | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN);
+            raiseSoon();
+        }
+    }
+
+    // When the dashboard is tapped it comes in front of the floating app windows.
+    // Shortly after, bring every remembered window back to the front, in its own zone.
+    private void raiseSoon() {
+        if (!keepTop || pinned.isEmpty() || wv == null) {
+            return;
+        }
+        wv.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                raiseAll();
+            }
+        }, 250);
+    }
+
+    private void raiseAll() {
+        if (!keepTop || !hasWindowFocus()) {
+            return;
+        }
+        long now = SystemClock.uptimeMillis();
+        if (now - lastRaise < 2000) {
+            return;
+        }
+        lastRaise = now;
+        for (Map.Entry<String, Rect> e : pinned.entrySet()) {
+            startPkg(e.getKey(), true, e.getValue());
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int req, int res, Intent data) {
+        if (req == REQ_FILE && chooser != null) {
+            chooser.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(res, data));
+            chooser = null;
+            return;
+        }
+        super.onActivityResult(req, res, data);
+    }
+
+    @Override
+    public void onBackPressed() {
+        moveTaskToBack(true);
+    }
+
+    private static String nz(String s) {
+        return s == null ? "" : s;
+    }
+
+    private void openExternal(String u) {
+        Intent in = null;
+        try {
+            if (u.startsWith("intent:")) {
+                in = Intent.parseUri(u, Intent.URI_INTENT_SCHEME);
+            } else {
+                in = new Intent(Intent.ACTION_VIEW, Uri.parse(u));
+            }
+            in.addCategory(Intent.CATEGORY_BROWSABLE);
+            in.setComponent(null);
+            in.setSelector(null);
+            in.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            String pk = in.getPackage();
+            Uri d = in.getData();
+            boolean noTarget = (d == null || d.getHost() == null || d.getHost().length() == 0);
+            if (pk != null && noTarget && (in.getAction() == null || Intent.ACTION_VIEW.equals(in.getAction()) || Intent.ACTION_MAIN.equals(in.getAction()))) {
+                Intent li = getPackageManager().getLaunchIntentForPackage(pk);
+                if (li != null) {
+                    li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(li);
+                    return;
+                }
+            }
+            startActivity(in);
+        } catch (Exception e) {
+            try {
+                String fb = (in == null) ? null : in.getStringExtra("browser_fallback_url");
+                if (fb != null) {
+                    Intent f = new Intent(Intent.ACTION_VIEW, Uri.parse(fb));
+                    f.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(f);
+                }
+            } catch (Exception e2) {
+            }
+        }
+    }
+
+    private boolean startPkg(final String pkg, final boolean windowed, final Rect bounds) {
+        try {
+            final Intent li = getPackageManager().getLaunchIntentForPackage(pkg);
+            if (li == null) {
+                return false;
+            }
+            li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            if (windowed && bounds != null) {
+                pinned.put(pkg, new Rect(bounds));
+            }
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        if (windowed) {
+                            li.addFlags(Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT);
+                            if (bounds != null) {
+                                ActivityOptions o = ActivityOptions.makeBasic();
+                                o.setLaunchBounds(bounds);
+                                startActivity(li, o.toBundle());
+                            } else {
+                                startActivity(li);
+                            }
+                        } else {
+                            startActivity(li);
+                        }
+                    } catch (Exception e) {
+                    }
+                }
+            });
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private MediaController pickSession() {
+        MediaSessionManager m = (MediaSessionManager) getSystemService(Context.MEDIA_SESSION_SERVICE);
+        List<MediaController> l = m.getActiveSessions(new ComponentName(this, MediaListener.class));
+        MediaController best = null;
+        for (MediaController c : l) {
+            PlaybackState st = c.getPlaybackState();
+            if (st != null && st.getState() == PlaybackState.STATE_PLAYING) {
+                return c;
+            }
+            if (best == null) {
+                best = c;
+            }
+        }
+        return best;
+    }
+
+    public class Bridge {
+        @JavascriptInterface
+        public String apps() {
+            try {
+                PackageManager pm = getPackageManager();
+                Intent i = new Intent(Intent.ACTION_MAIN);
+                i.addCategory(Intent.CATEGORY_LAUNCHER);
+                List<ResolveInfo> l = pm.queryIntentActivities(i, 0);
+                List<String[]> out = new ArrayList<String[]>();
+                Set<String> seen = new HashSet<String>();
+                for (ResolveInfo r : l) {
+                    String p = r.activityInfo.packageName;
+                    if (p.equals(getPackageName()) || !seen.add(p)) {
+                        continue;
+                    }
+                    out.add(new String[]{String.valueOf(r.loadLabel(pm)), p});
+                }
+                Collections.sort(out, new Comparator<String[]>() {
+                    @Override
+                    public int compare(String[] a, String[] b) {
+                        return a[0].compareToIgnoreCase(b[0]);
+                    }
+                });
+                JSONArray arr = new JSONArray();
+                for (String[] o : out) {
+                    JSONArray e = new JSONArray();
+                    e.put(o[0]);
+                    e.put(o[1]);
+                    arr.put(e);
+                }
+                return arr.toString();
+            } catch (Exception e) {
+                return "[]";
+            }
+        }
+
+        @JavascriptInterface
+        public boolean launch(String pkg) {
+            return startPkg(pkg, false, null);
+        }
+
+        @JavascriptInterface
+        public boolean launchWin(String pkg, String mode) {
+            DisplayMetrics d = getResources().getDisplayMetrics();
+            int w = d.widthPixels;
+            int h = d.heightPixels;
+            Rect r;
+            if ("L".equals(mode)) {
+                r = new Rect(0, 0, (int) (w * 0.32f), h);
+            } else if ("F".equals(mode)) {
+                r = new Rect((int) (w * 0.15f), (int) (h * 0.12f), (int) (w * 0.85f), (int) (h * 0.88f));
+            } else {
+                r = new Rect((int) (w * 0.32f), 0, w, h);
+            }
+            return startPkg(pkg, true, r);
+        }
+
+        @JavascriptInterface
+        public boolean inSplit() {
+            return isInMultiWindowMode();
+        }
+
+        @JavascriptInterface
+        public boolean launchAdjacent(String pkg) {
+            return startPkg(pkg, true, null);
+        }
+
+        @JavascriptInterface
+        public boolean launchRect(String pkg, int l, int t, int r, int b) {
+            float d = getResources().getDisplayMetrics().density;
+            Rect rc = new Rect(Math.round(l * d), Math.round(t * d), Math.round(r * d), Math.round(b * d));
+            return startPkg(pkg, true, rc);
+        }
+
+        // Turn the "bring app windows back to the front when the dashboard is tapped" behaviour on or off.
+        @JavascriptInterface
+        public void keepOnTop(boolean on) {
+            keepTop = on;
+        }
+
+        // Stop re-raising one app (call this if you close its window and don't want it to reopen).
+        @JavascriptInterface
+        public void forget(String pkg) {
+            pinned.remove(pkg);
+        }
+
+        @JavascriptInterface
+        public void forgetAll() {
+            pinned.clear();
+        }
+
+        @JavascriptInterface
+        public String assist() {
+            try {
+                Intent i = new Intent(Intent.ACTION_ASSIST);
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(i);
+                return "assist";
+            } catch (Exception e) {
+            }
+            try {
+                Intent li = getPackageManager().getLaunchIntentForPackage("com.anthropic.claude");
+                if (li != null) {
+                    li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(li);
+                    return "app";
+                }
+            } catch (Exception e) {
+            }
+            return "none";
+        }
+
+        @JavascriptInterface
+        public String overlay(boolean on, String json) {
+            try {
+                Intent s = new Intent(MainActivity.this, OverlayService.class);
+                if (!on) {
+                    stopService(s);
+                    return "off";
+                }
+                if (!Settings.canDrawOverlays(MainActivity.this)) {
+                    return "perm";
+                }
+                s.putExtra("json", json);
+                startForegroundService(s);
+                return "on";
+            } catch (Exception e) {
+                return "err";
+            }
+        }
+
+        @JavascriptInterface
+        public void overlayPerm() {
+            try {
+                Intent p = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()));
+                p.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(p);
+            } catch (Exception e) {
+            }
+        }
+
+        @JavascriptInterface
+        public String media() {
+            JSONObject o = new JSONObject();
+            try {
+                MediaController c = pickSession();
+                o.put("ok", true);
+                if (c != null) {
+                    MediaMetadata md = c.getMetadata();
+                    PlaybackState st = c.getPlaybackState();
+                    o.put("title", md == null ? "" : nz(md.getString(MediaMetadata.METADATA_KEY_TITLE)));
+                    o.put("artist", md == null ? "" : nz(md.getString(MediaMetadata.METADATA_KEY_ARTIST)));
+                    o.put("app", c.getPackageName());
+                    o.put("playing", st != null && st.getState() == PlaybackState.STATE_PLAYING);
+                }
+            } catch (SecurityException e) {
+                try {
+                    o.put("ok", false);
+                } catch (Exception e2) {
+                }
+            } catch (Exception e) {
+            }
+            return o.toString();
+        }
+
+        @JavascriptInterface
+        public void mediaCmd(String cmd) {
+            try {
+                MediaController c = pickSession();
+                if (c == null) {
+                    return;
+                }
+                MediaController.TransportControls t = c.getTransportControls();
+                if ("next".equals(cmd)) {
+                    t.skipToNext();
+                } else if ("prev".equals(cmd)) {
+                    t.skipToPrevious();
+                } else if ("toggle".equals(cmd)) {
+                    PlaybackState st = c.getPlaybackState();
+                    if (st != null && st.getState() == PlaybackState.STATE_PLAYING) {
+                        t.pause();
+                    } else {
+                        t.play();
+                    }
+                }
+            } catch (Exception e) {
+            }
+        }
+
+        @JavascriptInterface
+        public void grantMedia() {
+            try {
+                Intent i = new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS);
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(i);
+            } catch (Exception e) {
+            }
+        }
+
+        @JavascriptInterface
+        public int getVol(int stream) {
+            try {
+                AudioManager a = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+                int mx = a.getStreamMaxVolume(stream);
+                return mx == 0 ? 0 : Math.round(100f * a.getStreamVolume(stream) / mx);
+            } catch (Exception e) {
+                return 0;
+            }
+        }
+
+        @JavascriptInterface
+        public void setVol(int stream, int pct) {
+            try {
+                AudioManager a = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+                int mx = a.getStreamMaxVolume(stream);
+                a.setStreamVolume(stream, Math.round(mx * pct / 100f), 0);
+            } catch (Exception e) {
+            }
+        }
+
+        @JavascriptInterface
+        public void setBrightness(final int pct) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    WindowManager.LayoutParams lp = getWindow().getAttributes();
+                    lp.screenBrightness = Math.max(0.05f, Math.min(1f, pct / 100f));
+                    getWindow().setAttributes(lp);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public float lux() {
+            return lux;
+        }
+    }
+}
+'''
+
+FILES['app/src/main/java/com/customheadunit/app/OverlayService.java'] = r'''package com.customheadunit.app;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.Service;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.content.pm.ServiceInfo;
+import android.graphics.PixelFormat;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
+import android.os.IBinder;
+import android.view.Gravity;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+public class OverlayService extends Service {
+    private WindowManager wm;
+    private LinearLayout box;
+
+    @Override
+    public IBinder onBind(Intent i) {
+        return null;
+    }
+
+    @Override
+    public int onStartCommand(Intent i, int flags, int id) {
+        startFg();
+        String json = (i == null) ? null : i.getStringExtra("json");
+        build(json == null ? "[]" : json);
+        return START_NOT_STICKY;
+    }
+
+    private void startFg() {
+        String ch = "dock";
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        nm.createNotificationChannel(new NotificationChannel(ch, "Dock", NotificationManager.IMPORTANCE_MIN));
+        Notification.Builder b = new Notification.Builder(this, ch);
+        b.setContentTitle("Custom Head Unit dock").setSmallIcon(R.drawable.ic_launcher).setOngoing(true);
+        Notification n = b.build();
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(7, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+        } else {
+            startForeground(7, n);
+        }
+    }
+
+    private int dp(int v) {
+        return (int) (v * getResources().getDisplayMetrics().density);
+    }
+
+    private TextView btn(String label, Drawable icon, int color) {
+        TextView t = new TextView(this);
+        t.setText(label);
+        t.setTextColor(color);
+        t.setTextSize(11f);
+        t.setGravity(Gravity.CENTER);
+        t.setPadding(dp(8), dp(8), dp(8), dp(8));
+        if (icon != null) {
+            icon.setBounds(0, 0, dp(40), dp(40));
+            t.setCompoundDrawables(null, icon, null, null);
+            t.setCompoundDrawablePadding(dp(2));
+        }
+        return t;
+    }
+
+    private void build(String json) {
+        if (wm == null) {
+            wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+        }
+        if (box != null) {
+            try {
+                wm.removeView(box);
+            } catch (Exception e) {
+            }
+        }
+        box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(6), dp(6), dp(6), dp(6));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0xE6171A22);
+        bg.setCornerRadius(dp(18));
+        box.setBackground(bg);
+        final PackageManager pm = getPackageManager();
+
+        TextView home = btn("Dash", getDrawable(R.drawable.ic_launcher), 0xFFFFB347);
+        home.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                Intent in = new Intent(OverlayService.this, MainActivity.class);
+                in.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+                startActivity(in);
+            }
+        });
+        box.addView(home);
+
+        try {
+            JSONArray a = new JSONArray(json);
+            for (int k = 0; k < a.length(); k++) {
+                JSONObject o = a.getJSONObject(k);
+                final String p = o.optString("p");
+                Drawable ic = null;
+                try {
+                    ic = pm.getApplicationIcon(p);
+                } catch (Exception e) {
+                }
+                TextView t = btn(o.optString("n"), ic, 0xFFF1E9DC);
+                t.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        try {
+                            Intent li = pm.getLaunchIntentForPackage(p);
+                            if (li != null) {
+                                li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                                startActivity(li);
+                            }
+                        } catch (Exception e) {
+                        }
+                    }
+                });
+                box.addView(t);
+            }
+        } catch (Exception e) {
+        }
+
+        TextView x = btn("Close", null, 0xFF8D8A84);
+        x.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                stopSelf();
+            }
+        });
+        box.addView(x);
+
+        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                PixelFormat.TRANSLUCENT);
+        lp.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
+        wm.addView(box, lp);
+    }
+
+    @Override
+    public void onDestroy() {
+        if (wm != null && box != null) {
+            try {
+                wm.removeView(box);
+            } catch (Exception e) {
+            }
+        }
+        box = null;
+        super.onDestroy();
+    }
+}
+'''
+
+FILES['app/src/main/res/values/styles.xml'] = r'''<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="AppTheme" parent="android:Theme.DeviceDefault.NoActionBar">
+        <item name="android:windowBackground">#0D0F14</item>
+        <item name="android:statusBarColor">#0D0F14</item>
+        <item name="android:navigationBarColor">#0D0F14</item>
+    </style>
+</resources>
+'''
+
+FILES['app/src/main/res/drawable/ic_launcher.xml'] = r'''<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#0D0F14"
+        android:pathData="M0,0h108v108h-108z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFB347"
+        android:strokeWidth="8"
+        android:pathData="M54,54m-28,0a28,28 0 1,1 56,0a28,28 0 1,1 -56,0" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFB347"
+        android:strokeWidth="8"
+        android:strokeLineCap="round"
+        android:pathData="M54,54L54,34M54,54L68,62" />
+</vector>
+'''
+
 for path, text in FILES.items():
     full = os.path.join("android", path)
     os.makedirs(os.path.dirname(full), exist_ok=True)
