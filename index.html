@@ -23,7 +23,7 @@ body{background:var(--bg);color:var(--text);font-family:var(--ff);font-weight:va
 .ex{position:absolute;top:8px;right:8px;z-index:2;width:42px;height:42px;border-radius:12px;border:1px solid var(--edge);background:var(--pan2);color:var(--amber);font-size:22px;cursor:pointer}
 .catch{display:none;position:absolute;inset:0;z-index:3;cursor:pointer}.back .catch{display:block}
 .fill{display:block;width:100%;height:100%;border:0}
-#w-map .fill{filter:var(--map)}
+#w-map[data-src="osm"] .fill{filter:var(--map)}
 .tw{height:100%;display:flex;flex-direction:column;justify-content:center;gap:10px;padding:12px 58px 12px 18px}
 @container (min-aspect-ratio:3/2){.tw{flex-direction:row;align-items:center;gap:18px}}
 .cell{flex:1;display:flex;flex-direction:column;justify-content:center;min-width:0;min-height:0}
@@ -120,6 +120,7 @@ a:focus-visible,button:focus-visible,select:focus-visible,input:focus-visible{ou
         <div class="hint" id="ah">Any installed Android app works with its package name (the text after id= in its Play Store link), or paste a web link. In Edit mode, tap a tile to change it.</div></div>
     </div>
   </section>
+  <section class="w" id="w-navwin" aria-label="App window"><div class="np" id="navbox"></div></section>
   <section class="w" id="w-settings" aria-label="Settings"></section>
   <nav class="strip" id="strip" aria-label="Taskbar"></nav>
 </main>
@@ -130,8 +131,8 @@ a:focus-visible,button:focus-visible,select:focus-visible,input:focus-visible{ou
   var $=function(i){return document.getElementById(i);};
   function mk(t,c,x){var e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e;}
   function copy(o){return JSON.parse(JSON.stringify(o));}
-  var IDS=['i1','i2','i3','i4','media','map','apps','radar'],ALL=IDS.concat(['settings']),NS=[2,3,4,6,8],W={};
-  var NAMES={i1:'Info',i2:'Info',i3:'Info',i4:'Info',media:'Media',map:'Map',apps:'Apps',radar:'Weather radar',settings:'Settings'};
+  var IDS=['i1','i2','i3','i4','media','map','apps','radar','navwin'],ALL=IDS.concat(['settings']),NS=[2,3,4,6,8],W={};
+  var NAMES={i1:'Info',i2:'Info',i3:'Info',i4:'Info',media:'Media',map:'Map',apps:'Apps',radar:'Weather radar',navwin:'App window',settings:'Settings'};
   ALL.forEach(function(i){W[i]=$('w-'+i);});
   var FONTS=['Barlow','Barlow Condensed','Roboto','Oswald','Orbitron','Roboto Mono'];
   var ICONS={
@@ -153,12 +154,12 @@ a:focus-visible,button:focus-visible,select:focus-visible,input:focus-visible{ou
   },ICN=Object.keys(ICONS);
   var CAT=[['Android Auto','com.google.android.projection.gearhead'],['Apple Music','com.apple.android.music'],['Calculator (Samsung)','com.sec.android.app.popupcalculator'],['Calendar (Google)','com.google.android.calendar'],['Calendar (Samsung)','com.samsung.android.calendar'],['Camera (Samsung)','com.sec.android.app.camera'],['Chrome','com.android.chrome'],['Claude','com.anthropic.claude'],['Clock (Samsung)','com.sec.android.app.clockpackage'],['Contacts (Google)','com.google.android.contacts'],['Contacts (Samsung)','com.samsung.android.app.contacts'],['Deezer','deezer.android.app'],['Facebook','com.facebook.katana'],['Files (Samsung My Files)','com.sec.android.app.myfiles'],['Gallery (Samsung)','com.sec.android.gallery3d'],['Gmail','com.google.android.gm'],['Google Drive','com.google.android.apps.docs'],['Google Maps','com.google.android.apps.maps'],['Google Photos','com.google.android.apps.photos'],['Messages (Google)','com.google.android.apps.messaging'],['Messages (Samsung)','com.samsung.android.messaging'],['Messenger','com.facebook.orca'],['Netflix','com.netflix.mediaclient'],['Phone (Samsung)','com.samsung.android.dialer'],['Play Store','com.android.vending'],['Proton Mail','ch.protonmail.android'],['Samsung Internet','com.sec.android.app.sbrowser'],['Settings','com.android.settings'],['SmartTube','com.teamsmart.videomanager.tv'],['Spotify','com.spotify.music'],['Waze','com.waze'],['Weather (Samsung)','com.sec.android.daemonapp'],['WhatsApp','com.whatsapp'],['YouTube','com.google.android.youtube'],['YouTube Music','com.google.android.apps.youtube.music']];
   var CLAUDE='intent://#Intent;package=com.anthropic.claude;S.browser_fallback_url=https%3A%2F%2Fclaude.ai;end';
-  var VER='Alpha 2.0',APP=!!window.Android,LUX=-1;
+  var VER='Alpha 3.0',APP=!!window.Android,LUX=-1,NAVP='',NAVN='';
   var DS={lw:32,th:28,gap:10,rad:16,bw:[1,1,1,1,1,1,1,1],bo:100,thm:'#ffb347',lnk:true,bc:'#2a2f3b',sep:false,isw:'thin',
     mode:'auto',asrc:'sun',nt0:'19:30',nt1:'06:00',bday:100,bnight:60,
     ff:'Barlow',ffb:'Barlow Condensed',fsz:100,fc:'',fb:false,fi:false,
-    follow:true,wake:false,awake:true,tbw:62,tbl:false,tbfs:11,lockon:false,lockspd:10,dock:false,lux:20,rcc:'AU',
-    tbi:[{id:'waze',n:'Waze',a:'open',v:'com.waze',ic:'pin'},{id:'phone',n:'Phone',a:'open',v:'tel:',ic:'phone'},{id:'text',n:'Text',a:'open',v:'sms:',ic:'chat'},{id:'claude',n:'Claude',a:'open',v:CLAUDE,ic:'spark'},{id:'apps',n:'Apps',a:'focus',v:'apps',ic:'grid'},{id:'mode',n:'Mode',a:'mode',v:'',ic:'sun'},{id:'full',n:'Full',a:'full',v:'',ic:'full'},{id:'set',n:'Settings',a:'settings',v:'',ic:'sliders'}],
+    follow:true,wake:false,awake:true,tbw:62,tbl:false,tbfs:11,lockon:false,lockspd:10,dock:false,lux:20,rcc:'AU',msrc:'osm',navpkg:'com.waze',navname:'Waze',
+    tbi:[{id:'waze',n:'Waze',a:'win',v:'com.waze',pos:'M',ic:'pin'},{id:'phone',n:'Phone',a:'win',v:'com.samsung.android.dialer',pos:'M',ic:'phone'},{id:'text',n:'Text',a:'win',v:'com.samsung.android.messaging',pos:'M',ic:'chat'},{id:'claude',n:'Claude',a:'claude',v:'',ic:'spark'},{id:'apps',n:'Apps',a:'focus',v:'apps',ic:'grid'},{id:'mode',n:'Mode',a:'mode',v:'',ic:'sun'},{id:'full',n:'Full',a:'full',v:'',ic:'full'},{id:'set',n:'Settings',a:'settings',v:'',ic:'sliders'}],
     mb:[{k:'spotify',n:'Spotify',v:'https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M',ic:'music'},{k:'radio',n:'Radio',v:'',ic:'radio'},{k:'now',n:'Now playing',v:'',ic:'music'}],
     st:'Nova 100\nKIIS 101.1\nGold 104.3\nTriple M Melbourne\nTriple J\nFox FM Melbourne',
     sp:[[['time','weather'],['speed'],['heading'],['trip'],['date']],[['speed'],['compass'],['sun']],[['weather'],['date']],[['trip'],['battery']],[['time'],['weather']],[['time'],['weather']],[['time'],['weather']],[['time'],['weather']]]};
@@ -170,6 +171,12 @@ a:focus-visible,button:focus-visible,select:focus-visible,input:focus-visible{ou
     if(!Array.isArray(SET.mb)||!SET.mb.length)SET.mb=copy(DS.mb);
     if(!Array.isArray(SET.bw)||SET.bw.length<8)SET.bw=copy(DS.bw);
     if(typeof SET.st!=='string'||SET.st.indexOf('novafm.com.au')>-1)SET.st=DS.st;
+    SET.tbi.forEach(function(x){
+      if(x.id==='waze'&&x.a==='open'&&x.v==='com.waze'){x.a='win';x.pos='M';}
+      if(x.id==='phone'&&x.a==='open'&&x.v==='tel:'){x.a='win';x.v='com.samsung.android.dialer';x.pos='M';}
+      if(x.id==='text'&&x.a==='open'&&x.v==='sms:'){x.a='win';x.v='com.samsung.android.messaging';x.pos='M';}
+      if(x.id==='claude'&&x.a==='open'){x.a='claude';x.v='';}
+    });
     if(!SET.tbi.some(function(x){return x.a==='settings';}))SET.tbi.push(copy(DS.tbi[7]));
   }
   fix();
@@ -216,7 +223,7 @@ a:focus-visible,button:focus-visible,select:focus-visible,input:focus-visible{ou
 
   /* ---------- layout ---------- */
   function apply(){
-    document.body.classList.toggle('focus',!!focus);
+    document.body.classList.toggle('focus',!!focus);if(!focus)NAVP='';
     var dh=$('dash').style,N=lay.length,cols,rows,areas,tw=SET.tbw+'px',TL=SET.tbl;
     if(window.matchMedia('(max-width:760px),(orientation:portrait)').matches){dh.gridTemplateColumns=dh.gridTemplateRows=dh.gridTemplateAreas='';}
     else{
@@ -237,7 +244,7 @@ a:focus-visible,button:focus-visible,select:focus-visible,input:focus-visible{ou
       W[i].style.borderWidth=(SET.bw[slot>-1?slot:2]||0)+'px';
       W[i].classList.toggle('back',!!focus&&i==='map');
     });
-    renderInfo();
+    renderInfo();renderNav();
   }
   function commit(){applyLook();saveS();apply();}
   function toggleFocus(i){focus=(focus===i)?null:i;if(focus==='settings')buildSettings();apply();}
@@ -249,6 +256,21 @@ a:focus-visible,button:focus-visible,select:focus-visible,input:focus-visible{ou
   window.addEventListener('resize',apply);
 
   /* ---------- taskbar ---------- */
+  function openNav(){
+    if(!APP){toast('App windows need the Android app');return;}
+    var p=NAVP||SET.navpkg;if(!p)return;
+    var r=W.navwin.getBoundingClientRect(),ok=false;
+    try{ok=Android.launchRect(p,Math.round(r.left),Math.round(r.top),Math.round(r.right),Math.round(r.bottom));}catch(e){}
+    if(!ok)toast('App not found. Pick it in Settings, then Taskbar');
+  }
+  function renderNav(){
+    var b=$('navbox');b.textContent='';if(W.navwin.hidden)return;
+    var n=(NAVP?NAVN:SET.navname)||'App';
+    b.appendChild(dv('p',n+' window'));b.appendChild(dv('l2',APP?'The real app opens over this area.':'App windows need the Android app.'));
+    var r=mk('div','erow');r.appendChild(btn('Open '+n,openNav));
+    if(focus==='navwin')r.appendChild(btn('Back to dashboard',function(){focus=null;apply();}));
+    b.appendChild(r);
+  }
   function pkgOf(it){var v=it.v||'',m=v.match(/package=([A-Za-z0-9_.]+)/);if(m)return m[1];return /^[A-Za-z][\w]*(\.[A-Za-z][\w]*)+$/.test(v)?v:'';}
   function syncDock(user){
     if(!APP)return;
@@ -259,7 +281,13 @@ a:focus-visible,button:focus-visible,select:focus-visible,input:focus-visible{ou
   }
   function act(it){
     if(it.a==='focus')toggleFocus(it.v||'apps');
-    else if(it.a==='win'){if(APP){try{Android.launchWin(pkgOf(it),it.pos||'R');}catch(e){}}else toast('Windows need the Android app');}
+    else if(it.a==='claude'){if(APP){try{Android.assist();}catch(e){}}else{window.location.href=CLAUDE;}}
+    else if(it.a==='win'){
+      var pk=pkgOf(it),pz=it.pos||'M';
+      if(!APP){window.location.href=hrefOf(it.v);return;}
+      if(pz==='M'){NAVP=pk;NAVN=it.n;focus='navwin';apply();setTimeout(openNav,450);}
+      else{var ok=false;try{ok=Android.launchWin(pk,pz);}catch(e){}if(!ok)toast('App not found. Pick it in Settings, then Taskbar');}
+    }
     else if(it.a==='settings'){if(SET.lockon&&S.speed!=null&&S.speed*3.6>SET.lockspd&&focus!=='settings'){toast('Settings locked while moving');return;}toggleFocus('settings');}
     else if(it.a==='mode'){SET.mode=SET.mode==='auto'?'day':SET.mode==='day'?'night':'auto';saveS();applyLook();toast('Mode: '+SET.mode.charAt(0).toUpperCase()+SET.mode.slice(1));}
     else if(it.a==='full'){try{if(document.fullscreenElement)document.exitFullscreen();else document.documentElement.requestFullscreen();}catch(e){}}
@@ -411,7 +439,13 @@ a:focus-visible,button:focus-visible,select:focus-visible,input:focus-visible{ou
   }
   function km(a,b,c,d){var r=Math.PI/180,x=(c-a)*r,y=(d-b)*r,h=Math.sin(x/2)*Math.sin(x/2)+Math.cos(a*r)*Math.cos(c*r)*Math.sin(y/2)*Math.sin(y/2);return 12742*Math.asin(Math.sqrt(h));}
   function moved(k,dist,ms){var a=anch[k],t=Date.now();if(a&&(km(a.lat,a.lon,pos.lat,pos.lon)<dist||t-a.t<ms))return false;anch[k]={lat:pos.lat,lon:pos.lon,t:t};return true;}
-  function setMap(){var la=pos.lat,lo=pos.lon;$('mapf').src='https://www.openstreetmap.org/export/embed.html?bbox='+(lo-.05).toFixed(4)+'%2C'+(la-.03).toFixed(4)+'%2C'+(lo+.05).toFixed(4)+'%2C'+(la+.03).toFixed(4)+'&layer=mapnik&marker='+la.toFixed(4)+'%2C'+lo.toFixed(4);}
+  function mapUrl(){
+    var la=pos.lat,lo=pos.lon;
+    if(SET.msrc==='waze')return 'https://embed.waze.com/iframe?zoom=13&lat='+la.toFixed(4)+'&lon='+lo.toFixed(4)+'&ct=livemap';
+    if(SET.msrc==='google')return 'https://maps.google.com/maps?q='+la.toFixed(5)+','+lo.toFixed(5)+'&z=14&output=embed';
+    return 'https://www.openstreetmap.org/export/embed.html?bbox='+(lo-.05).toFixed(4)+'%2C'+(la-.03).toFixed(4)+'%2C'+(lo+.05).toFixed(4)+'%2C'+(la+.03).toFixed(4)+'&layer=mapnik&marker='+la.toFixed(4)+'%2C'+lo.toFixed(4);
+  }
+  function setMap(){W.map.setAttribute('data-src',SET.msrc);$('mapf').src=mapUrl();}
   function setRadar(){$('radf').src='https://embed.windy.com/embed2.html?lat='+pos.lat.toFixed(2)+'&lon='+pos.lon.toFixed(2)+'&zoom=7&overlay=radar&product=radar&marker=true&calendar=now&type=map&location=coordinates&metricWind=km%2Fh&metricTemp=%C2%B0C';}
   function onPos(p){
     if(!SET.follow)return;
@@ -520,11 +554,22 @@ a:focus-visible,button:focus-visible,select:focus-visible,input:focus-visible{ou
       var n=+v;if(n<lay.length)lay=lay.slice(0,n);else IDS.forEach(function(k){if(lay.length<n&&lay.indexOf(k)<0)lay.push(k);});
       saveL();apply();buildSettings(true);})));
     lay.forEach(function(id,n){
-      g.appendChild(field('Section '+(n+1)+' ('+posName(n,lay.length)+')',sel([['info','Info'],['media','Media'],['map','Map'],['apps','Apps'],['radar','Weather radar']],isInfo(id)?'info':id,function(v){
+      g.appendChild(field('Section '+(n+1)+' ('+posName(n,lay.length)+')',sel([['info','Info'],['media','Media'],['map','Map'],['apps','Apps'],['radar','Weather radar'],['navwin','App window (real app)']],isInfo(id)?'info':id,function(v){
         if(v==='info'){if(isInfo(id))return;var f=['i1','i2','i3','i4'].filter(function(k){return lay.indexOf(k)<0;})[0];if(!f){buildSettings(true);return;}lay[n]=f;}
         else{var j=lay.indexOf(v);if(j>-1)lay[j]=lay[n];lay[n]=v;}
         saveL();apply();buildSettings(true);})));
     });
+  }
+  function mapGroup(g){
+    g.appendChild(field('Map view',sel([['osm','OpenStreetMap'],['waze','Waze live map'],['google','Google Maps']],SET.msrc,function(v){SET.msrc=v;saveS();setMap();})));
+    var n1=inp(SET.navname,function(v){SET.navname=v;saveS();});n1.placeholder='Name, e.g. Waze';
+    var n2=inp(SET.navpkg,function(v){SET.navpkg=v;saveS();});n2.placeholder='Package, e.g. com.waze';
+    g.appendChild(field('Navigation app name',n1));g.appendChild(field('Navigation app package',n2));
+    if(APP){
+      g.appendChild(btn('Pick navigation app',function(){pickApp(function(a){SET.navname=a.n;SET.navpkg=a.t;saveS();buildSettings(true);});}));
+      g.appendChild(btn('Test: open it in the main area',function(){NAVP=SET.navpkg;NAVN=SET.navname;focus='navwin';apply();setTimeout(openNav,450);}));
+    }
+    g.appendChild(mk('div','hint','Map views only show a map. For real navigation, set a section to App window, or tap Waze on the taskbar: the real app opens over the main area and the map moves left.'));
   }
   function taskEditor(g){
     SET.tbi.forEach(function(it,i){
@@ -533,11 +578,11 @@ a:focus-visible,button:focus-visible,select:focus-visible,input:focus-visible{ou
       top.appendChild(btn('\u2191',function(){mv(SET.tbi,i,-1,renderStrip);}));top.appendChild(btn('\u2193',function(){mv(SET.tbi,i,1,renderStrip);}));
       if(it.a!=='settings')top.appendChild(btn('\u00d7',function(){SET.tbi.splice(i,1);done();buildSettings(true);}));
       ed.appendChild(top);
-      var row=mk('div','erow'),as=sel([['open','Open app or link'],['focus','Show a panel'],['mode','Day/night toggle'],['full','Full screen'],['settings','Settings']].concat(APP?[['win','Open app in a window']]:[]),it.a,function(v){it.a=v;it.v=v==='focus'?'apps':'';done();buildSettings(true);});
+      var row=mk('div','erow'),as=sel([['open','Open app or link'],['focus','Show a panel'],['mode','Day/night toggle'],['full','Full screen'],['settings','Settings'],['claude','Claude assistant']].concat(APP?[['win','Open app in a window']]:[]),it.a,function(v){it.a=v;it.v=v==='focus'?'apps':'';done();buildSettings(true);});
       if(it.a==='settings')as.disabled=true;row.appendChild(as);
       if(it.a==='open'||it.a==='win'){var vi=inp(it.v,function(v){it.v=v;done();});vi.placeholder='Package name or link';row.appendChild(vi);
         row.appendChild(btn('Pick app',function(){pickApp(function(a){it.v=a.t;if(!it.n||it.n==='New')it.n=a.n;done();buildSettings(true);});}));}
-      if(it.a==='win')row.appendChild(sel([['R','Right (main)'],['L','Left (side)'],['F','Floating']],it.pos||'R',function(v){it.pos=v;saveS();}));
+      if(it.a==='win')row.appendChild(sel([['M','Main area (map moves left)'],['R','Right side'],['L','Left side'],['F','Floating']],it.pos||'M',function(v){it.pos=v;saveS();}));
       if(it.a==='focus')row.appendChild(sel([['apps','Apps'],['radar','Weather radar'],['media','Media']],it.v,function(v){it.v=v;saveS();}));
       ed.appendChild(row);ed.appendChild(iconRow(it,done));g.appendChild(ed);
     });
@@ -604,6 +649,7 @@ a:focus-visible,button:focus-visible,select:focus-visible,input:focus-visible{ou
       g.appendChild(slider('Night brightness',20,100,'%',function(){return SET.bnight;},function(v){SET.bnight=v;},60));
       g.appendChild(mk('div','hint','Brightness darkens the picture. Real backlight control and the light sensor need the Android app.'));
       g=grp(body,'LAYOUT',['layout']);secSelects(g);
+      g=grp(body,'MAP & NAVIGATION',['msrc','navpkg','navname']);mapGroup(g);
       g=grp(body,'TASKBAR',['tbi']);taskEditor(g);
       g=grp(body,'MEDIA',['mb','st']);mediaEditor(g);
       g=grp(body,'INFO PAGES',['sp']);pageEditor(g);
@@ -667,7 +713,7 @@ a:focus-visible,button:focus-visible,select:focus-visible,input:focus-visible{ou
     if(Date.now()-lastWake<6000)return;lastWake=Date.now();
     var b=document.querySelector('[data-id="claude"]');if(!b)return;
     b.classList.add('pulse');setTimeout(function(){b.classList.remove('pulse');},3200);
-    try{if(b.href)window.location.href=b.href;}catch(e){}
+    try{b.click();}catch(e){}
   }
   function stopWake(){if(wake){var w=wake;wake=null;w.onend=null;try{w.abort();}catch(e){}}}
   function startWake(){
@@ -685,7 +731,7 @@ a:focus-visible,button:focus-visible,select:focus-visible,input:focus-visible{ou
   document.addEventListener('visibilitychange',function(){if(!wl)keepAwake();});
 
   /* ---------- start ---------- */
-  applyLook();buildMedia();renderStrip();renderApps();apply();
+  applyLook();buildMedia();renderStrip();renderApps();apply();setMap();
   loadWx();setInterval(loadWx,600000);setInterval(applyLook,30000);setInterval(renderInfo,1000);setInterval(updNow,2000);
   setInterval(function(){if(APP){try{LUX=Android.lux();}catch(e){}if(SET.asrc==='light')applyLook();}},5000);
   if(navigator.geolocation){navigator.geolocation.watchPosition(onPos,function(){},{enableHighAccuracy:false,maximumAge:30000,timeout:30000});}
