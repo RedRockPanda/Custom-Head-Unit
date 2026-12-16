@@ -43,7 +43,7 @@ android {
         minSdk 26
         targetSdk 34
         versionCode 8
-        versionName '3.4-alpha'
+        versionName '3.5-alpha'
     }
     signingConfigs {
         debug {
@@ -220,7 +220,8 @@ public class MainActivity extends Activity {
 
     // Windows opened with launchRect/launchWin, remembered so they can be brought back to the front.
     private final Map<String, Rect> pinned = new ConcurrentHashMap<String, Rect>();
-    private volatile boolean keepTop = true;
+    private volatile boolean keepTop = false;
+    private final Set<String> shown = Collections.synchronizedSet(new HashSet<String>());
     private long lastRaise = 0;
 
     // Widgets are real Android views placed over the web page, one per dashboard zone.
@@ -655,20 +656,10 @@ public class MainActivity extends Activity {
                 public void run() {
                     try {
                         if (windowed) {
-                            boolean split = "split".equals(winMode());
-                            if (split) {
-                                li.addFlags(Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT);
-                            }
+                            li.addFlags(Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT);
                             if (bounds != null) {
                                 ActivityOptions o = ActivityOptions.makeBasic();
                                 o.setLaunchBounds(bounds);
-                                if (!split) {
-                                    try {
-                                        ActivityOptions.class.getMethod("setLaunchWindowingMode", int.class).invoke(o, 5);
-                                    } catch (Throwable t) {
-                                        HLog.w("launch", "freeform request not available: " + t);
-                                    }
-                                }
                                 startActivity(li, o.toBundle());
                             } else {
                                 startActivity(li);
@@ -687,22 +678,27 @@ public class MainActivity extends Activity {
         }
     }
 
-    // Saved window alignment: per-mille (0..1000) of the screen, stored as "l,t,r,b" under aln_<key>.
-    private Rect savedAlign(String key) {
-        try {
-            String v = getSharedPreferences("chu", MODE_PRIVATE).getString("aln_" + key, "");
-            if (v == null || v.length() < 7) {
-                return null;
-            }
-            String[] a = v.split(",");
-            DisplayMetrics d = getResources().getDisplayMetrics();
-            int w = d.widthPixels;
-            int h = d.heightPixels;
-            return new Rect(Integer.parseInt(a[0]) * w / 1000, Integer.parseInt(a[1]) * h / 1000,
-                    Integer.parseInt(a[2]) * w / 1000, Integer.parseInt(a[3]) * h / 1000);
-        } catch (Exception e) {
-            return null;
+    // First tap on an app button opens it, the second tap hides it behind the dashboard.
+    private boolean toggledOff(String pkg) {
+        if (!shown.remove(pkg)) {
+            shown.add(pkg);
+            return false;
         }
+        pinned.remove(pkg);
+        HLog.w("launch", "toggle off " + pkg);
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Intent in = new Intent(MainActivity.this, MainActivity.class);
+                    in.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+                    startActivity(in);
+                } catch (Exception e) {
+                    HLog.w("launch", "back to dashboard failed: " + e);
+                }
+            }
+        });
+        return true;
     }
 
     private String winMode() {
@@ -763,6 +759,9 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public boolean launch(String pkg) {
+            if (toggledOff(pkg)) {
+                return true;
+            }
             return startPkg(pkg, false, null);
         }
 
@@ -779,9 +778,8 @@ public class MainActivity extends Activity {
             } else {
                 r = new Rect((int) (w * 0.32f), 0, w, h);
             }
-            Rect sv = savedAlign(mode == null ? "M" : mode);
-            if (sv != null) {
-                r = sv;
+            if (toggledOff(pkg)) {
+                return true;
             }
             return startPkg(pkg, true, r);
         }
@@ -793,6 +791,9 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public boolean launchAdjacent(String pkg) {
+            if (toggledOff(pkg)) {
+                return true;
+            }
             return startPkg(pkg, true, null);
         }
 
@@ -800,9 +801,8 @@ public class MainActivity extends Activity {
         public boolean launchRect(String pkg, int l, int t, int r, int b) {
             float d = getResources().getDisplayMetrics().density;
             Rect rc = new Rect(Math.round(l * d), Math.round(t * d), Math.round(r * d), Math.round(b * d));
-            Rect sv = savedAlign("M");
-            if (sv != null) {
-                rc = sv;
+            if (toggledOff(pkg)) {
+                return true;
             }
             return startPkg(pkg, true, rc);
         }
@@ -811,6 +811,12 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void keepOnTop(boolean on) {
             keepTop = on;
+            HLog.w("start", "keep windows in front set to " + on);
+        }
+
+        @JavascriptInterface
+        public boolean getKeepOnTop() {
+            return keepTop;
         }
 
         // Stop re-raising one app (call this if you close its window and don't want it to reopen).
@@ -822,59 +828,6 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void forgetAll() {
             pinned.clear();
-        }
-
-        @JavascriptInterface
-        public String getAlign(String key) {
-            return getSharedPreferences("chu", MODE_PRIVATE).getString("aln_" + key, "");
-        }
-
-        @JavascriptInterface
-        public void setAlign(String key, int l, int t, int r, int b) {
-            getSharedPreferences("chu", MODE_PRIVATE).edit().putString("aln_" + key, l + "," + t + "," + r + "," + b).apply();
-            HLog.w("align", key + " saved " + l + "," + t + "," + r + "," + b);
-        }
-
-        @JavascriptInterface
-        public void clearAlign(String key) {
-            getSharedPreferences("chu", MODE_PRIVATE).edit().remove("aln_" + key).apply();
-        }
-
-        // Open an app at the given per-mille rectangle (used by the alignment tool's Test button).
-        @JavascriptInterface
-        public boolean testWin(String pkg, int l, int t, int r, int b) {
-            DisplayMetrics d = getResources().getDisplayMetrics();
-            int w = d.widthPixels;
-            int h = d.heightPixels;
-            return startPkg(pkg, true, new Rect(l * w / 1000, t * h / 1000, r * w / 1000, b * h / 1000));
-        }
-
-        @JavascriptInterface
-        public String winCaps() {
-            int s1 = 0;
-            int s2 = 0;
-            boolean ff = false;
-            try {
-                ff = getPackageManager().hasSystemFeature("android.software.freeform_window_management");
-            } catch (Exception e) {
-            }
-            try {
-                s1 = Settings.Global.getInt(getContentResolver(), "enable_freeform_support", 0);
-                s2 = Settings.Global.getInt(getContentResolver(), "force_resizable_activities", 0);
-            } catch (Exception e) {
-            }
-            return "{\"ff\":" + ff + ",\"s1\":" + s1 + ",\"s2\":" + s2 + ",\"sdk\":" + Build.VERSION.SDK_INT + "}";
-        }
-
-        @JavascriptInterface
-        public void devSettings() {
-            try {
-                Intent i = new Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS);
-                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                startActivity(i);
-            } catch (Exception e) {
-                HLog.w("start", "developer settings failed: " + e);
-            }
         }
 
         @JavascriptInterface
@@ -1595,62 +1548,6 @@ EXTRAS_JS = r'''(function(){
     p.appendChild(c);p.hidden=false;
   }
 
-  function align(key,title,H){
-    var W=window.innerWidth,Hh=window.innerHeight;
-    var d=A.getAlign(key);
-    var defs={M:[320,0,1000,1000],L:[0,0,320,1000],F:[150,120,850,880]};
-    var v=d?d.split(',').map(Number):defs[key];
-    var R={l:v[0]*W/1000,t:v[1]*Hh/1000,r:v[2]*W/1000,b:v[3]*Hh/1000};
-    var apps=parse(A.apps(),[]),pk='com.waze',have=false;
-    apps.forEach(function(a){if(a[1]===pk){have=true;}});
-    if(!have&&apps.length){pk=apps[0][1];}
-    function pm(x,n){return Math.round(x*1000/n);}
-    var ov=H.mk('div',null);
-    ov.style.cssText='position:fixed;left:0;top:0;right:0;bottom:0;z-index:99999;background:rgba(0,0,0,.6);touch-action:none;color:#fff;font:14px sans-serif';
-    var box=H.mk('div',null);
-    box.style.cssText='position:absolute;border:3px solid #ffb347;background:rgba(255,179,71,.15);box-sizing:border-box;touch-action:none';
-    var lab=H.mk('div',null);
-    lab.style.cssText='position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);font-weight:700;text-align:center;pointer-events:none;white-space:pre';
-    box.appendChild(lab);
-    function mkpin(){var p=H.mk('div',null);p.style.cssText='position:absolute;width:64px;height:64px;margin:-32px 0 0 -32px;border-radius:50%;background:#ffb347;border:4px solid #fff;touch-action:none';return p;}
-    var p1=mkpin(),p2=mkpin();
-    function clamp(){var m=140;R.l=Math.max(0,Math.min(R.l,W-m));R.t=Math.max(0,Math.min(R.t,Hh-m));R.r=Math.min(W,Math.max(R.r,R.l+m));R.b=Math.min(Hh,Math.max(R.b,R.t+m));}
-    function draw(){clamp();
-      box.style.left=R.l+'px';box.style.top=R.t+'px';box.style.width=(R.r-R.l)+'px';box.style.height=(R.b-R.t)+'px';
-      p1.style.left=R.l+'px';p1.style.top=R.t+'px';p2.style.left=R.r+'px';p2.style.top=R.b+'px';
-      lab.textContent=title+'\n'+Math.round(R.l)+','+Math.round(R.t)+' to '+Math.round(R.r)+','+Math.round(R.b);}
-    function drag(p,fx){
-      p.addEventListener('pointerdown',function(e){p.setPointerCapture(e.pointerId);e.preventDefault();});
-      p.addEventListener('pointermove',function(e){if(p.hasPointerCapture(e.pointerId)){fx(e.clientX,e.clientY);draw();}});
-    }
-    drag(p1,function(x,y){R.l=x;R.t=y;});
-    drag(p2,function(x,y){R.r=x;R.b=y;});
-    var mv=null;
-    box.addEventListener('pointerdown',function(e){if(e.target!==box&&e.target!==lab){return;}box.setPointerCapture(e.pointerId);mv={x:e.clientX,y:e.clientY,l:R.l,t:R.t,w:R.r-R.l,h:R.b-R.t};});
-    box.addEventListener('pointermove',function(e){if(!mv){return;}R.l=Math.max(0,Math.min(W-mv.w,mv.l+e.clientX-mv.x));R.t=Math.max(0,Math.min(Hh-mv.h,mv.t+e.clientY-mv.y));R.r=R.l+mv.w;R.b=R.t+mv.h;draw();});
-    box.addEventListener('pointerup',function(){mv=null;});
-    var panel=H.mk('div',null);
-    panel.style.cssText='position:absolute;left:50%;transform:translateX(-50%);bottom:8px;background:#11151c;border:1px solid #2a2f3b;border-radius:12px;padding:8px;max-width:96%;z-index:3';
-    var atTop=false;
-    [['Left','l'],['Top','t'],['Right','r'],['Bottom','b']].forEach(function(e){
-      var row=H.mk('div','erow');row.appendChild(H.mk('span',null,e[0]+' edge'));
-      [-10,-1,1,10].forEach(function(n){row.appendChild(H.btn((n>0?'+':'')+n,function(){R[e[1]]+=n;draw();}));});
-      panel.appendChild(row);
-    });
-    var pr=H.mk('div','erow');
-    pr.appendChild(H.sel(apps.map(function(a){return [a[1],a[0]];}),pk,function(x){pk=x;}));
-    pr.appendChild(H.btn('Test open',function(){clamp();var ok=false;try{ok=A.testWin(pk,pm(R.l,W),pm(R.t,Hh),pm(R.r,W),pm(R.b,Hh));}catch(x){}if(!ok){H.toast('App not found');}}));
-    panel.appendChild(pr);
-    var br=H.mk('div','erow');
-    br.appendChild(H.btn('Save',function(){clamp();A.setAlign(key,pm(R.l,W),pm(R.t,Hh),pm(R.r,W),pm(R.b,Hh));H.toast('Saved');}));
-    br.appendChild(H.btn('Reset',function(){A.clearAlign(key);var f=defs[key];R={l:f[0]*W/1000,t:f[1]*Hh/1000,r:f[2]*W/1000,b:f[3]*Hh/1000};draw();H.toast('Back to default');}));
-    br.appendChild(H.btn('Panel up/down',function(){atTop=!atTop;panel.style.bottom=atTop?'auto':'8px';panel.style.top=atTop?'8px':'auto';}));
-    br.appendChild(H.btn('Close',function(){ov.remove();}));
-    panel.appendChild(br);
-    ov.appendChild(box);ov.appendChild(p1);ov.appendChild(p2);ov.appendChild(panel);
-    document.body.appendChild(ov);draw();
-  }
-
   window.chuUI={
     widgets:function(g,H){
       var zone=ZONES[0][0],box=H.mk('div',null);
@@ -1670,23 +1567,11 @@ EXTRAS_JS = r'''(function(){
       g.appendChild(H.btn('Choose widget\u2026',function(){picker(zone,H);}));
       g.appendChild(H.mk('div','hint','The widget fills the chosen zone. That zone must be on screen: set one of the Layout sections to it first (Basic tab, Layout). Widgets cover whatever the zone normally shows.'));
     },
-    windows:function(g,H){
-      var st=H.mk('div','hint','');
-      function upd(){
-        var c=parse(A.winCaps(),{});
-        var ok=c.ff||c.s1===1||c.s2===1;
-        st.textContent=ok?'Floating windows: switched on in Android, so app windows can be sized and placed exactly.':'Floating windows: NOT switched on in Android yet, so it ignores window sizes and may use split screen. Open Developer options and turn on \u201cEnable freeform windows\u201d and \u201cForce activities to be resizable\u201d, then restart the tablet.';
-      }
-      upd();document.addEventListener('visibilitychange',upd);
-      g.appendChild(st);
-      g.appendChild(H.btn('Open Developer options',function(){A.devSettings();}));
-      g.appendChild(H.field('Open apps',H.sel([['float','Floating window (exact size)'],['split','Split screen'],['full','Full screen']],A.getWinMode(),function(v){A.setWinMode(v);})));
-      [['M','Align main window (map area)'],['L','Align left window'],['F','Align floating window']].forEach(function(x){
-        g.appendChild(H.btn(x[1],function(){align(x[0],x[1],H);}));
-      });
-      g.appendChild(H.mk('div','hint','Drag the two corner pins (or the whole box) to place a window anywhere, then use the nudge buttons for fine tuning and Test open to check. Taskbar apps set to that position open exactly there. Open this from the full-screen dashboard, not from split screen.'));
-    },
     startup:function(g,H){
+      g.appendChild(H.check('Keep app windows in front of the dashboard (experimental)',function(){return !!A.getKeepOnTop();},function(v){A.keepOnTop(v);}));
+      g.appendChild(H.mk('div','hint','Tap an app button once to open it and again to hide it. Leave the switch above off unless you want windows forced back to the front.'));
+      g.appendChild(H.field('Open apps',H.sel([['float','Floating window in the zone'],['full','Full screen']],A.getWinMode(),function(v){A.setWinMode(v);})));
+      g.appendChild(H.mk('div','hint','Full screen avoids split screen. Use the floating dock (Basic settings, Location and voice) or the Home button to get back to the dashboard.'));
       g.appendChild(H.check('Start the dashboard when the tablet boots',function(){return !!A.getAutoStart();},function(v){A.setAutoStart(v);}));
       var st=H.mk('div','hint','');
       function upd(){st.textContent=A.hasOverlay()?'Display over other apps: allowed.':'Display over other apps: NOT allowed yet. Start-up at boot needs it.';}
@@ -1712,7 +1597,7 @@ EXTRAS_JS = r'''(function(){
 })();
 '''
 
-SETTINGS_PATCH = r'''if(APP&&window.chuUI){var H={btn:btn,mk:mk,sel:sel,field:field,check:check,toast:toast};g=grp(body,'APP WINDOWS');window.chuUI.windows(g,H);g=grp(body,'WIDGETS');window.chuUI.widgets(g,H);g=grp(body,'START-UP');window.chuUI.startup(g,H);g=grp(body,'LOGS & DIAGNOSTICS');window.chuUI.logs(g,H);}'''
+SETTINGS_PATCH = r'''if(APP&&window.chuUI){var H={btn:btn,mk:mk,sel:sel,field:field,check:check,toast:toast};g=grp(body,'WIDGETS');window.chuUI.widgets(g,H);g=grp(body,'START-UP');window.chuUI.startup(g,H);g=grp(body,'LOGS & DIAGNOSTICS');window.chuUI.logs(g,H);}'''
 
 KEYSTORE_B64 = '''MIIKZgIBAzCCChAGCSqGSIb3DQEHAaCCCgEEggn9MIIJ+TCCBcAGCSqGSIb3DQEHAaCCBbEEggWt\
 MIIFqTCCBaUGCyqGSIb3DQEMCgECoIIFQDCCBTwwZgYJKoZIhvcNAQUNMFkwOAYJKoZIhvcNAQUM\
@@ -1778,7 +1663,7 @@ def patch_html(src, old, new):
 
 with open("index.html", encoding="utf-8") as f:
     html = f.read()
-html = patch_html(html, "var VER='Alpha 3.1'", "var VER='Alpha 3.4'")
+html = patch_html(html, "var VER='Alpha 3.1'", "var VER='Alpha 3.5'")
 html = patch_html(html, "g=grp(body,'BACKUP & UPDATES');", SETTINGS_PATCH + "g=grp(body,'BACKUP & UPDATES');")
 html = patch_html(html, "</body>", '<script src="extras.js"></script>\n</body>')
 with open(os.path.join(assets, "index.html"), "w", encoding="utf-8") as f:
