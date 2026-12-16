@@ -42,8 +42,8 @@ android {
         applicationId 'com.customheadunit.app'
         minSdk 26
         targetSdk 34
-        versionCode 6
-        versionName '3.2-alpha'
+        versionCode 7
+        versionName '3.3-alpha'
     }
     signingConfigs {
         debug {
@@ -636,6 +636,9 @@ public class MainActivity extends Activity {
     }
 
     private boolean startPkg(final String pkg, final boolean windowed, final Rect bounds) {
+        if (windowed && bounds != null && "full".equals(winMode())) {
+            return startPkg(pkg, false, null);
+        }
         try {
             final Intent li = getPackageManager().getLaunchIntentForPackage(pkg);
             if (li == null) {
@@ -672,6 +675,10 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             return false;
         }
+    }
+
+    private String winMode() {
+        return getSharedPreferences("chu", MODE_PRIVATE).getString("winmode", "float");
     }
 
     private MediaController pickSession() {
@@ -779,6 +786,17 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void forgetAll() {
             pinned.clear();
+        }
+
+        @JavascriptInterface
+        public String getWinMode() {
+            return winMode();
+        }
+
+        @JavascriptInterface
+        public void setWinMode(String m) {
+            MainActivity.this.getSharedPreferences("chu", MODE_PRIVATE).edit().putString("winmode", m).apply();
+            HLog.w("start", "app window mode set to " + m);
         }
 
         @JavascriptInterface
@@ -1456,7 +1474,7 @@ EXTRAS_JS = r'''(function(){
     var pk=document.getElementById('pick'),blocked=!!(pk&&!pk.hidden);
     cur.forEach(function(w){
       var el=document.getElementById('w-'+w.zone),vis=false,r={left:0,top:0,right:0,bottom:0};
-      if(el&&!el.hidden&&!blocked){var b=el.getBoundingClientRect();if(b.width>60&&b.height>60){vis=true;r=b;}}
+      if(el&&!el.hidden&&!blocked){var b=el.getBoundingClientRect(),tb=el.querySelector('.tabs'),top=b.top;if(tb){top=tb.getBoundingClientRect().bottom;}if(b.width>60&&b.bottom-top>60){vis=true;r={left:b.left,top:top,right:b.right,bottom:b.bottom};}}
       try{A.widgetRect(w.zone,Math.round(r.left)+4,Math.round(r.top)+4,Math.round(r.right)-4,Math.round(r.bottom)-4,vis);}catch(e){}
     });
   },350);
@@ -1508,6 +1526,8 @@ EXTRAS_JS = r'''(function(){
       g.appendChild(H.mk('div','hint','The widget fills the chosen zone. That zone must be on screen: set one of the Layout sections to it first (Basic tab, Layout). Widgets cover whatever the zone normally shows.'));
     },
     startup:function(g,H){
+      g.appendChild(H.field('Open apps',H.sel([['float','Floating window in the zone'],['full','Full screen']],A.getWinMode(),function(v){A.setWinMode(v);})));
+      g.appendChild(H.mk('div','hint','Full screen avoids split screen. Use the floating dock (Basic settings, Location and voice) or the Home button to get back to the dashboard.'));
       g.appendChild(H.check('Start the dashboard when the tablet boots',function(){return !!A.getAutoStart();},function(v){A.setAutoStart(v);}));
       var st=H.mk('div','hint','');
       function upd(){st.textContent=A.hasOverlay()?'Display over other apps: allowed.':'Display over other apps: NOT allowed yet. Start-up at boot needs it.';}
@@ -1599,7 +1619,7 @@ def patch_html(src, old, new):
 
 with open("index.html", encoding="utf-8") as f:
     html = f.read()
-html = patch_html(html, "var VER='Alpha 3.1'", "var VER='Alpha 3.2'")
+html = patch_html(html, "var VER='Alpha 3.1'", "var VER='Alpha 3.3'")
 html = patch_html(html, "g=grp(body,'BACKUP & UPDATES');", SETTINGS_PATCH + "g=grp(body,'BACKUP & UPDATES');")
 html = patch_html(html, "</body>", '<script src="extras.js"></script>\n</body>')
 with open(os.path.join(assets, "index.html"), "w", encoding="utf-8") as f:
