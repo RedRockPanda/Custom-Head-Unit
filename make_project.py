@@ -1,7 +1,7 @@
 # Run by the GitHub workflow: writes the Android project into ./android and copies index.html into it.
 # v3.2: when the dashboard regains focus it re-raises every app window that was opened with launchRect/launchWin,
 # so floating Waze/Spotify/Phone windows no longer get buried when you tap the dashboard.
-import os, shutil
+import os, shutil, base64
 
 FILES = {}
 
@@ -42,8 +42,16 @@ android {
         applicationId 'com.customheadunit.app'
         minSdk 26
         targetSdk 34
-        versionCode 5
+        versionCode 6
         versionName '3.2-alpha'
+    }
+    signingConfigs {
+        debug {
+            storeFile file('debug.keystore')
+            storePassword 'android'
+            keyAlias 'androiddebugkey'
+            keyPassword 'android'
+        }
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
@@ -66,8 +74,12 @@ FILES['app/src/main/AndroidManifest.xml'] = r'''<?xml version="1.0" encoding="ut
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <queries>
+        <intent>
+            <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+        </intent>
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
@@ -91,7 +103,20 @@ FILES['app/src/main/AndroidManifest.xml'] = r'''<?xml version="1.0" encoding="ut
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.HOME" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
         </activity>
+
+        <receiver
+            android:name=".BootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
 
         <service
             android:name=".OverlayService"
@@ -128,6 +153,19 @@ FILES['app/src/main/java/com/customheadunit/app/MainActivity.java'] = r'''packag
 import android.Manifest;
 import android.app.Activity;
 import android.app.ActivityOptions;
+import android.appwidget.AppWidgetHost;
+import android.appwidget.AppWidgetHostView;
+import android.appwidget.AppWidgetManager;
+import android.appwidget.AppWidgetProviderInfo;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
+import android.webkit.ConsoleMessage;
+import android.widget.FrameLayout;
+import java.io.PrintWriter;
+import java.io.StringWriter;
+import java.util.HashMap;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
@@ -185,6 +223,18 @@ public class MainActivity extends Activity {
     private volatile boolean keepTop = true;
     private long lastRaise = 0;
 
+    // Widgets are real Android views placed over the web page, one per dashboard zone.
+    private FrameLayout root;
+    private AppWidgetManager awm;
+    private AppWidgetHost host;
+    private final Map<String, AppWidgetHostView> wviews = new HashMap<String, AppWidgetHostView>();
+    private final Map<String, String> lastRect = new HashMap<String, String>();
+    private volatile String pendingZone = null;
+    private volatile int pendingId = -1;
+    private static final int REQ_BIND = 13;
+    private static final int REQ_CFG = 14;
+    private static final int HOST_ID = 1024;
+
     private final SensorEventListener lightListener = new SensorEventListener() {
         @Override
         public void onSensorChanged(SensorEvent e) {
@@ -199,10 +249,17 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
+        HLog.init(this);
+        installCrashLogger();
+        logDeviceInfo();
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         wv = new WebView(this);
         wv.setBackgroundColor(Color.parseColor("#0D0F14"));
-        setContentView(wv);
+        root = new FrameLayout(this);
+        root.addView(wv, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        setContentView(root);
+        awm = AppWidgetManager.getInstance(this);
+        host = new AppWidgetHost(this, HOST_ID);
 
         WebSettings s = wv.getSettings();
         s.setJavaScriptEnabled(true);
@@ -219,6 +276,15 @@ public class MainActivity extends Activity {
         wv.addJavascriptInterface(new Bridge(), "Android");
 
         wv.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onConsoleMessage(ConsoleMessage cm) {
+                ConsoleMessage.MessageLevel lv = cm.messageLevel();
+                if (lv == ConsoleMessage.MessageLevel.ERROR || lv == ConsoleMessage.MessageLevel.WARNING) {
+                    HLog.w("page", lv + ": " + cm.message() + " (" + cm.sourceId() + ":" + cm.lineNumber() + ")");
+                }
+                return true;
+            }
+
             @Override
             public void onGeolocationPermissionsShowPrompt(String origin, GeolocationPermissions.Callback cb) {
                 cb.invoke(origin, true, false);
@@ -271,6 +337,34 @@ public class MainActivity extends Activity {
         }
 
         wv.loadUrl("file:///android_asset/index.html");
+        restoreWidgets();
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        try {
+            host.startListening();
+        } catch (Exception e) {
+            HLog.w("widget", "startListening failed: " + e);
+        }
+    }
+
+    @Override
+    protected void onStop() {
+        try {
+            host.stopListening();
+        } catch (Exception e) {
+        }
+        super.onStop();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
+        super.onRequestPermissionsResult(code, perms, results);
+        for (int i = 0; i < perms.length && i < results.length; i++) {
+            HLog.w("perm", perms[i] + " = " + (results[i] == PackageManager.PERMISSION_GRANTED ? "granted" : "denied"));
+        }
     }
 
     @Override
@@ -335,6 +429,10 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onActivityResult(int req, int res, Intent data) {
+        if (req == REQ_BIND || req == REQ_CFG) {
+            handleWidgetResult(req, res);
+            return;
+        }
         if (req == REQ_FILE && chooser != null) {
             chooser.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(res, data));
             chooser = null;
@@ -346,6 +444,154 @@ public class MainActivity extends Activity {
     @Override
     public void onBackPressed() {
         moveTaskToBack(true);
+    }
+
+    private void installCrashLogger() {
+        final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
+            @Override
+            public void uncaughtException(Thread t, Throwable e) {
+                try {
+                    StringWriter sw = new StringWriter();
+                    e.printStackTrace(new PrintWriter(sw));
+                    HLog.w("CRASH", "thread " + t.getName() + "\n" + sw.toString());
+                } catch (Exception ignore) {
+                }
+                if (prev != null) {
+                    prev.uncaughtException(t, e);
+                }
+            }
+        });
+    }
+
+    private void logDeviceInfo() {
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            DisplayMetrics d = getResources().getDisplayMetrics();
+            HLog.w("start", "Custom Head Unit " + pi.versionName + " on " + Build.MANUFACTURER + " " + Build.MODEL
+                    + ", Android " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + "), screen "
+                    + d.widthPixels + "x" + d.heightPixels + " density " + d.density
+                    + ", overlayPermission=" + Settings.canDrawOverlays(this)
+                    + ", location=" + (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED));
+        } catch (Exception e) {
+            HLog.w("start", "device info failed: " + e);
+        }
+    }
+
+    private void restoreWidgets() {
+        try {
+            SharedPreferences p = getSharedPreferences("chu_widgets", MODE_PRIVATE);
+            for (Map.Entry<String, ?> en : p.getAll().entrySet()) {
+                int id = ((Number) en.getValue()).intValue();
+                AppWidgetProviderInfo info = awm.getAppWidgetInfo(id);
+                if (info == null) {
+                    p.edit().remove(en.getKey()).apply();
+                    continue;
+                }
+                attachWidget(en.getKey(), id, info);
+            }
+        } catch (Exception e) {
+            HLog.w("widget", "restore failed: " + e);
+        }
+    }
+
+    private void attachWidget(String zone, int id, AppWidgetProviderInfo info) {
+        AppWidgetHostView old = wviews.remove(zone);
+        if (old != null) {
+            root.removeView(old);
+        }
+        AppWidgetHostView hv = host.createView(this, id, info);
+        hv.setVisibility(View.GONE);
+        root.addView(hv, new FrameLayout.LayoutParams(1, 1));
+        wviews.put(zone, hv);
+        lastRect.remove(zone);
+        HLog.w("widget", "attached " + info.provider.flattenToShortString() + " to zone " + zone);
+    }
+
+    private void afterBind(int id) {
+        try {
+            AppWidgetProviderInfo info = awm.getAppWidgetInfo(id);
+            if (info == null) {
+                host.deleteAppWidgetId(id);
+                HLog.w("widget", "bind gave no provider info");
+                return;
+            }
+            if (info.configure != null) {
+                host.startAppWidgetConfigureActivityForResult(this, id, 0, REQ_CFG, null);
+                return;
+            }
+            finishWidget(id);
+        } catch (Exception e) {
+            HLog.w("widget", "configure step failed: " + e);
+            finishWidget(id);
+        }
+    }
+
+    private void finishWidget(int id) {
+        try {
+            String zone = pendingZone;
+            AppWidgetProviderInfo info = awm.getAppWidgetInfo(id);
+            if (zone == null || info == null) {
+                return;
+            }
+            SharedPreferences p = getSharedPreferences("chu_widgets", MODE_PRIVATE);
+            int old = p.getInt(zone, -1);
+            if (old >= 0 && old != id) {
+                host.deleteAppWidgetId(old);
+            }
+            p.edit().putInt(zone, id).apply();
+            attachWidget(zone, id, info);
+            pendingZone = null;
+            pendingId = -1;
+            notifyWidgets();
+        } catch (Exception e) {
+            HLog.w("widget", "finish failed: " + e);
+        }
+    }
+
+    private void handleWidgetResult(int req, int res) {
+        if (res == RESULT_OK) {
+            if (req == REQ_BIND) {
+                afterBind(pendingId);
+            } else {
+                finishWidget(pendingId);
+            }
+        } else {
+            if (pendingId >= 0) {
+                try {
+                    host.deleteAppWidgetId(pendingId);
+                } catch (Exception e) {
+                }
+            }
+            pendingZone = null;
+            pendingId = -1;
+            HLog.w("widget", "cancelled at step " + req);
+        }
+    }
+
+    private void removeWidget(String zone) {
+        AppWidgetHostView hv = wviews.remove(zone);
+        if (hv != null) {
+            root.removeView(hv);
+        }
+        lastRect.remove(zone);
+        SharedPreferences p = getSharedPreferences("chu_widgets", MODE_PRIVATE);
+        int id = p.getInt(zone, -1);
+        if (id >= 0) {
+            host.deleteAppWidgetId(id);
+        }
+        p.edit().remove(zone).apply();
+        HLog.w("widget", "removed widget from zone " + zone);
+        notifyWidgets();
+    }
+
+    private void notifyWidgets() {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                wv.evaluateJavascript("window.chuWidgetsChanged&&window.chuWidgetsChanged()", null);
+            }
+        });
     }
 
     private static String nz(String s) {
@@ -393,8 +639,10 @@ public class MainActivity extends Activity {
         try {
             final Intent li = getPackageManager().getLaunchIntentForPackage(pkg);
             if (li == null) {
+                HLog.w("launch", "no launch intent for " + pkg + " (not installed?)");
                 return false;
             }
+            HLog.w("launch", pkg + " windowed=" + windowed + " bounds=" + bounds);
             li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             if (windowed && bounds != null) {
                 pinned.put(pkg, new Rect(bounds));
@@ -416,6 +664,7 @@ public class MainActivity extends Activity {
                             startActivity(li);
                         }
                     } catch (Exception e) {
+                        HLog.w("launch", "failed for " + pkg + ": " + e);
                     }
                 }
             });
@@ -530,6 +779,220 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void forgetAll() {
             pinned.clear();
+        }
+
+        @JavascriptInterface
+        public void log(String m) {
+            HLog.w("page", m);
+        }
+
+        @JavascriptInterface
+        public String getLog() {
+            return HLog.read(40000);
+        }
+
+        @JavascriptInterface
+        public void clearLog() {
+            HLog.clear();
+            HLog.w("log", "cleared");
+        }
+
+        @JavascriptInterface
+        public void shareLog() {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        Intent s = new Intent(Intent.ACTION_SEND);
+                        s.setType("text/plain");
+                        s.putExtra(Intent.EXTRA_SUBJECT, "Custom Head Unit log");
+                        s.putExtra(Intent.EXTRA_TEXT, HLog.read(60000));
+                        startActivity(Intent.createChooser(s, "Share log"));
+                    } catch (Exception e) {
+                        HLog.w("log", "share failed: " + e);
+                    }
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void copyText(final String t) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                        cm.setPrimaryClip(ClipData.newPlainText("log", t));
+                    } catch (Exception e) {
+                    }
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public boolean getAutoStart() {
+            return MainActivity.this.getSharedPreferences("chu", MODE_PRIVATE).getBoolean("autostart", true);
+        }
+
+        @JavascriptInterface
+        public void setAutoStart(boolean on) {
+            MainActivity.this.getSharedPreferences("chu", MODE_PRIVATE).edit().putBoolean("autostart", on).apply();
+            HLog.w("start", "start at boot set to " + on);
+        }
+
+        @JavascriptInterface
+        public boolean hasOverlay() {
+            return Settings.canDrawOverlays(MainActivity.this);
+        }
+
+        @JavascriptInterface
+        public void homeSettings() {
+            try {
+                Intent i = new Intent(Settings.ACTION_HOME_SETTINGS);
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(i);
+            } catch (Exception e) {
+                HLog.w("start", "home settings failed: " + e);
+            }
+        }
+
+        @JavascriptInterface
+        public String widgetProviders() {
+            JSONArray arr = new JSONArray();
+            try {
+                PackageManager pm = getPackageManager();
+                List<String[]> rows = new ArrayList<String[]>();
+                for (AppWidgetProviderInfo info : awm.getInstalledProviders()) {
+                    String app = info.provider.getPackageName();
+                    try {
+                        app = String.valueOf(pm.getApplicationLabel(pm.getApplicationInfo(info.provider.getPackageName(), 0)));
+                    } catch (Exception e) {
+                    }
+                    rows.add(new String[]{app + ": " + info.loadLabel(pm), info.provider.flattenToString()});
+                }
+                Collections.sort(rows, new Comparator<String[]>() {
+                    @Override
+                    public int compare(String[] a, String[] b) {
+                        return a[0].compareToIgnoreCase(b[0]);
+                    }
+                });
+                for (String[] r : rows) {
+                    JSONObject o = new JSONObject();
+                    o.put("n", r[0]);
+                    o.put("c", r[1]);
+                    arr.put(o);
+                }
+            } catch (Exception e) {
+                HLog.w("widget", "listing providers failed: " + e);
+            }
+            return arr.toString();
+        }
+
+        @JavascriptInterface
+        public String widgetList() {
+            JSONArray arr = new JSONArray();
+            try {
+                SharedPreferences p = MainActivity.this.getSharedPreferences("chu_widgets", MODE_PRIVATE);
+                PackageManager pm = getPackageManager();
+                for (Map.Entry<String, ?> en : p.getAll().entrySet()) {
+                    AppWidgetProviderInfo info = awm.getAppWidgetInfo(((Number) en.getValue()).intValue());
+                    JSONObject o = new JSONObject();
+                    o.put("zone", en.getKey());
+                    o.put("label", info == null ? "(missing)" : String.valueOf(info.loadLabel(pm)));
+                    arr.put(o);
+                }
+            } catch (Exception e) {
+                HLog.w("widget", "list failed: " + e);
+            }
+            return arr.toString();
+        }
+
+        @JavascriptInterface
+        public String widgetAdd(final String zone, String comp) {
+            try {
+                ComponentName cn = ComponentName.unflattenFromString(comp);
+                if (cn == null) {
+                    return "err";
+                }
+                final int id = host.allocateAppWidgetId();
+                pendingZone = zone;
+                pendingId = id;
+                HLog.w("widget", "adding " + comp + " to zone " + zone);
+                if (awm.bindAppWidgetIdIfAllowed(id, cn)) {
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            afterBind(id);
+                        }
+                    });
+                    return "ok";
+                }
+                final Intent i = new Intent(AppWidgetManager.ACTION_APPWIDGET_BIND);
+                i.putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id);
+                i.putExtra(AppWidgetManager.EXTRA_APPWIDGET_PROVIDER, cn);
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            startActivityForResult(i, REQ_BIND);
+                        } catch (Exception e) {
+                            HLog.w("widget", "permission screen failed: " + e);
+                        }
+                    }
+                });
+                return "bind";
+            } catch (Exception e) {
+                HLog.w("widget", "add failed: " + e);
+                return "err";
+            }
+        }
+
+        @JavascriptInterface
+        public void widgetRemove(final String zone) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    removeWidget(zone);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void widgetRect(final String zone, int l, int t, int r, int b, final boolean vis) {
+            final float d = getResources().getDisplayMetrics().density;
+            final int left = Math.round(l * d);
+            final int top = Math.round(t * d);
+            final int w = Math.max(1, Math.round((r - l) * d));
+            final int h = Math.max(1, Math.round((b - t) * d));
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    AppWidgetHostView hv = wviews.get(zone);
+                    if (hv == null) {
+                        return;
+                    }
+                    if (!vis) {
+                        if (hv.getVisibility() != View.GONE) {
+                            hv.setVisibility(View.GONE);
+                        }
+                        return;
+                    }
+                    String key = left + "," + top + "," + w + "," + h;
+                    if (!key.equals(lastRect.get(zone))) {
+                        lastRect.put(zone, key);
+                        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(w, h);
+                        lp.leftMargin = left;
+                        lp.topMargin = top;
+                        hv.setLayoutParams(lp);
+                        int wd = Math.round(w / d);
+                        int hd = Math.round(h / d);
+                        hv.updateAppWidgetSize(null, wd, hd, wd, hd);
+                    }
+                    if (hv.getVisibility() != View.VISIBLE) {
+                        hv.setVisibility(View.VISIBLE);
+                    }
+                }
+            });
         }
 
         @JavascriptInterface
@@ -845,6 +1308,105 @@ public class OverlayService extends Service {
 }
 '''
 
+FILES['app/src/main/java/com/customheadunit/app/HLog.java'] = r'''package com.customheadunit.app;
+
+import android.content.Context;
+import java.io.File;
+import java.io.FileWriter;
+import java.io.RandomAccessFile;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
+
+// Small file logger. Everything that matters (launches, permissions, widgets, page errors, crashes) lands here.
+public final class HLog {
+    private static File file;
+    private static final long MAX_BYTES = 400000L;
+
+    private HLog() {
+    }
+
+    public static synchronized void init(Context c) {
+        if (file == null) {
+            file = new File(c.getApplicationContext().getFilesDir(), "headunit.log");
+        }
+    }
+
+    public static synchronized void w(String tag, String msg) {
+        if (file == null) {
+            return;
+        }
+        try {
+            if (file.length() > MAX_BYTES) {
+                String keep = read(150000);
+                FileWriter t = new FileWriter(file, false);
+                t.write(keep);
+                t.close();
+            }
+            FileWriter fw = new FileWriter(file, true);
+            fw.write(new SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US).format(new Date()) + " [" + tag + "] " + msg + "\n");
+            fw.close();
+        } catch (Exception e) {
+        }
+    }
+
+    public static synchronized String read(int maxBytes) {
+        if (file == null || !file.exists()) {
+            return "";
+        }
+        try {
+            RandomAccessFile r = new RandomAccessFile(file, "r");
+            long len = r.length();
+            byte[] buf = new byte[(int) Math.min((long) maxBytes, len)];
+            r.seek(len - buf.length);
+            r.readFully(buf);
+            r.close();
+            return new String(buf, "UTF-8");
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    public static synchronized void clear() {
+        if (file != null) {
+            file.delete();
+        }
+    }
+}
+'''
+
+FILES['app/src/main/java/com/customheadunit/app/BootReceiver.java'] = r'''package com.customheadunit.app;
+
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.provider.Settings;
+
+public class BootReceiver extends BroadcastReceiver {
+    @Override
+    public void onReceive(Context c, Intent i) {
+        String a = (i == null) ? null : i.getAction();
+        if (!Intent.ACTION_BOOT_COMPLETED.equals(a)) {
+            return;
+        }
+        HLog.init(c);
+        boolean on = c.getSharedPreferences("chu", Context.MODE_PRIVATE).getBoolean("autostart", true);
+        boolean ov = Settings.canDrawOverlays(c);
+        HLog.w("boot", "boot completed, startAtBoot=" + on + ", overlayPermission=" + ov);
+        if (!on || !ov) {
+            return;
+        }
+        try {
+            Intent s = new Intent(c, MainActivity.class);
+            s.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            c.startActivity(s);
+        } catch (Exception e) {
+            HLog.w("boot", "start failed: " + e);
+        }
+    }
+}
+'''
+
 FILES['app/src/main/res/values/styles.xml'] = r'''<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="AppTheme" parent="android:Theme.DeviceDefault.NoActionBar">
@@ -878,6 +1440,149 @@ FILES['app/src/main/res/drawable/ic_launcher.xml'] = r'''<?xml version="1.0" enc
 </vector>
 '''
 
+EXTRAS_JS = r'''(function(){
+  var A=window.Android;
+  if(!A){return;}
+  var ZONES=[['navwin','App window zone'],['radar','Weather radar zone'],['apps','Apps zone'],['map','Map zone'],['media','Media zone']];
+  var cur=[],view=null;
+  function parse(s,d){try{return JSON.parse(s);}catch(e){return d;}}
+  function refresh(){cur=parse(A.widgetList(),[]);}
+  function zname(z){for(var i=0;i<ZONES.length;i++){if(ZONES[i][0]===z){return ZONES[i][1];}}return z;}
+  refresh();
+  window.chuWidgetsChanged=function(){refresh();if(view){view();}};
+
+  // Keep each native widget on top of its dashboard zone, and hide it when the zone is not on screen.
+  setInterval(function(){
+    var pk=document.getElementById('pick'),blocked=!!(pk&&!pk.hidden);
+    cur.forEach(function(w){
+      var el=document.getElementById('w-'+w.zone),vis=false,r={left:0,top:0,right:0,bottom:0};
+      if(el&&!el.hidden&&!blocked){var b=el.getBoundingClientRect();if(b.width>60&&b.height>60){vis=true;r=b;}}
+      try{A.widgetRect(w.zone,Math.round(r.left)+4,Math.round(r.top)+4,Math.round(r.right)-4,Math.round(r.bottom)-4,vis);}catch(e){}
+    });
+  },350);
+
+  function picker(zone,H){
+    var p=document.getElementById('pick');if(!p){return;}
+    p.textContent='';
+    var c=document.createElement('div');c.className='pickc';
+    var t=document.createElement('b');t.textContent='Choose a widget for the '+zname(zone);c.appendChild(t);
+    var q=document.createElement('input');q.className='in';q.type='search';q.placeholder='Search';
+    var l=document.createElement('div');l.className='plist';
+    var list=parse(A.widgetProviders(),[]);
+    function draw(){
+      l.textContent='';var s=q.value.toLowerCase();
+      list.filter(function(w){return w.n.toLowerCase().indexOf(s)>-1;}).forEach(function(w){
+        var r=document.createElement('button');r.type='button';r.className='prow';r.textContent=w.n;
+        r.addEventListener('click',function(){
+          p.hidden=true;
+          var res=A.widgetAdd(zone,w.c);
+          if(res==='bind'){H.toast('Approve the permission prompt');}
+          else if(res==='err'){H.toast('Could not add that widget');}
+        });
+        l.appendChild(r);
+      });
+      if(!l.childNodes.length){var e=document.createElement('div');e.className='hint';e.textContent=list.length?'No match':'No widgets found on this tablet';l.appendChild(e);}
+    }
+    q.addEventListener('input',draw);draw();
+    c.appendChild(q);c.appendChild(l);c.appendChild(H.btn('Cancel',function(){p.hidden=true;}));
+    p.appendChild(c);p.hidden=false;
+  }
+
+  window.chuUI={
+    widgets:function(g,H){
+      var zone=ZONES[0][0],box=H.mk('div',null);
+      function render(){
+        box.textContent='';
+        if(!cur.length){box.appendChild(H.mk('div','hint','No widgets yet.'));}
+        cur.forEach(function(w){
+          var row=H.mk('div','erow');
+          row.appendChild(H.mk('span',null,w.label+' \u2192 '+zname(w.zone)));
+          row.appendChild(H.btn('Remove',function(){A.widgetRemove(w.zone);}));
+          box.appendChild(row);
+        });
+      }
+      view=render;render();
+      g.appendChild(box);
+      g.appendChild(H.field('Show widget in',H.sel(ZONES,zone,function(v){zone=v;})));
+      g.appendChild(H.btn('Choose widget\u2026',function(){picker(zone,H);}));
+      g.appendChild(H.mk('div','hint','The widget fills the chosen zone. That zone must be on screen: set one of the Layout sections to it first (Basic tab, Layout). Widgets cover whatever the zone normally shows.'));
+    },
+    startup:function(g,H){
+      g.appendChild(H.check('Start the dashboard when the tablet boots',function(){return !!A.getAutoStart();},function(v){A.setAutoStart(v);}));
+      var st=H.mk('div','hint','');
+      function upd(){st.textContent=A.hasOverlay()?'Display over other apps: allowed.':'Display over other apps: NOT allowed yet. Start-up at boot needs it.';}
+      upd();document.addEventListener('visibilitychange',upd);
+      g.appendChild(st);
+      g.appendChild(H.btn('Allow display over other apps',function(){A.overlayPerm();}));
+      g.appendChild(H.btn('Choose Home app',function(){A.homeSettings();}));
+      g.appendChild(H.mk('div','hint','Choosing Custom Head Unit as the Home app opens it whenever you press Home. You can switch back in the same place.'));
+    },
+    logs:function(g,H){
+      var ta=H.mk('textarea','in');ta.readOnly=true;ta.style.minHeight='220px';ta.style.fontSize='12px';
+      function load(){var t=A.getLog();ta.value=t||'(log is empty)';ta.scrollTop=ta.scrollHeight;}
+      var r=H.mk('div','erow');
+      r.appendChild(H.btn('Refresh',load));
+      r.appendChild(H.btn('Share log',function(){A.shareLog();}));
+      r.appendChild(H.btn('Copy',function(){A.copyText(ta.value);H.toast('Copied');}));
+      r.appendChild(H.btn('Clear',function(){A.clearLog();load();}));
+      g.appendChild(r);g.appendChild(ta);
+      g.appendChild(H.mk('div','hint','Records app launches, permissions, widgets, page errors and crashes. Tap Share log and send it to Claude when something goes wrong.'));
+      load();
+    }
+  };
+})();
+'''
+
+SETTINGS_PATCH = r'''if(APP&&window.chuUI){var H={btn:btn,mk:mk,sel:sel,field:field,check:check,toast:toast};g=grp(body,'WIDGETS');window.chuUI.widgets(g,H);g=grp(body,'START-UP');window.chuUI.startup(g,H);g=grp(body,'LOGS & DIAGNOSTICS');window.chuUI.logs(g,H);}'''
+
+KEYSTORE_B64 = '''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'''
+
 for path, text in FILES.items():
     full = os.path.join("android", path)
     os.makedirs(os.path.dirname(full), exist_ok=True)
@@ -885,5 +1590,22 @@ for path, text in FILES.items():
         f.write(text)
 assets = os.path.join("android", "app", "src", "main", "assets")
 os.makedirs(assets, exist_ok=True)
-shutil.copy("index.html", os.path.join(assets, "index.html"))
+def patch_html(src, old, new):
+    if src.count(old) != 1:
+        print("WARNING: could not patch index.html at:", old[:50])
+        return src
+    return src.replace(old, new)
+
+
+with open("index.html", encoding="utf-8") as f:
+    html = f.read()
+html = patch_html(html, "var VER='Alpha 3.1'", "var VER='Alpha 3.2'")
+html = patch_html(html, "g=grp(body,'BACKUP & UPDATES');", SETTINGS_PATCH + "g=grp(body,'BACKUP & UPDATES');")
+html = patch_html(html, "</body>", '<script src="extras.js"></script>\n</body>')
+with open(os.path.join(assets, "index.html"), "w", encoding="utf-8") as f:
+    f.write(html)
+with open(os.path.join(assets, "extras.js"), "w", encoding="utf-8") as f:
+    f.write(EXTRAS_JS)
+with open(os.path.join("android", "app", "debug.keystore"), "wb") as f:
+    f.write(base64.b64decode(KEYSTORE_B64))
 print("Android project written to ./android")
