@@ -43,8 +43,8 @@ android {
         applicationId 'com.customheadunit.app'
         minSdk 26
         targetSdk 34
-        versionCode 11
-        versionName '3.8-alpha'
+        versionCode 12
+        versionName '3.9-alpha'
     }
     signingConfigs {
         debug {
@@ -919,6 +919,14 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void embedRestart(String pkg) {
             embed.restart(pkg);
+        }
+
+        @JavascriptInterface
+        public String assistNow(String method) {
+            if (embed != null && embed.assist(method)) {
+                return "shizuku";
+            }
+            return assist();
         }
 
         @JavascriptInterface
@@ -2498,6 +2506,22 @@ public final class Embed {
         return true;
     }
 
+    // Same as holding the power button: asks the system to open your default assistant (Claude).
+    public boolean assist(String method) {
+        final IBinder b = svc;
+        if (b == null) {
+            return false;
+        }
+        final String cmd = "show".equals(method) ? "cmd voiceinteraction show" : "input keyevent KEYCODE_ASSIST";
+        exec.execute(new Runnable() {
+            @Override
+            public void run() {
+                HLog.w("embed", "assistant via " + cmd + ": " + shell(b, cmd));
+            }
+        });
+        return true;
+    }
+
     public void restart(final String pkg) {
         final Zone z = zones.get(pkg);
         final IBinder b = svc;
@@ -2661,13 +2685,9 @@ EXTRAS_JS = r'''(function(){
       g.appendChild(H.mk('div','hint','The widget fills the chosen zone. That zone must be on screen: set one of the Layout sections to it first (Basic tab, Layout). Widgets cover whatever the zone normally shows.'));
     },
     startup:function(g,H){
-      g.appendChild(H.check('Keep app windows in front of the dashboard (experimental)',function(){return !!A.getKeepOnTop();},function(v){A.keepOnTop(v);}));
-      g.appendChild(H.mk('div','hint','Tap an app button once to open it and again to hide it. Leave the switch above off unless you want windows forced back to the front.'));
-      g.appendChild(H.field('Open apps',H.sel([['float','Floating window in the zone'],['full','Full screen']],A.getWinMode(),function(v){A.setWinMode(v);})));
-      g.appendChild(H.mk('div','hint','Full screen avoids split screen. Use the floating dock (Basic settings, Location and voice) or the Home button to get back to the dashboard.'));
       g.appendChild(H.check('Start the dashboard when the tablet boots',function(){return !!A.getAutoStart();},function(v){A.setAutoStart(v);}));
       var st=H.mk('div','hint','');
-      function upd(){st.textContent=A.hasOverlay()?'Display over other apps: allowed.':'Display over other apps: NOT allowed yet. Start-up at boot needs it.';}
+      function upd(){st.textContent=A.hasOverlay()?'Display over other apps: allowed.':'Display over other apps: NOT allowed yet. Starting at boot needs it.';}
       upd();document.addEventListener('visibilitychange',upd);
       g.appendChild(st);
       g.appendChild(H.btn('Allow display over other apps',function(){A.overlayPerm();}));
@@ -2719,25 +2739,89 @@ EXTRAS_JS = r'''(function(){
       if(a&&a.display<0){m.textContent=embMsg(a);m.style.display='block';}else{m.style.display='none';}
     });
   }
-  // A taskbar button for an app opens it in its window. Tap it again to hide it.
-  window.chuAct=function(it,pk){
-    var pkg='';
-    if(it.a==='claude'){pkg='com.anthropic.claude';}else if((it.a==='win'||it.a==='open')&&pk){pkg=pk;}
-    if(!pkg){return false;}
+  // ===== taskbar buttons: apps, groups, switching back =====
+  var labels=null,hist={media:[],map:[]};
+  function labelOf(p){if(!labels){labels={};try{JSON.parse(A.apps()).forEach(function(r){labels[r[1]]=r[0];});}catch(e){}}return labels[p]||p;}
+  function pkgFrom(v){v=v||'';var m=v.match(/package=([A-Za-z0-9_.]+)/);if(m){return m[1];}return /^[A-Za-z][\w]*(\.[A-Za-z][\w]*)+$/.test(v)?v:'';}
+  function appsOf(it){
+    if(it.a==='claude'){return ['com.anthropic.claude'];}
+    if(it.a==='win'||it.a==='open'){if(it.apps&&it.apps.length){return it.apps;}var p=pkgFrom(it.v);return p?[p]:[];}
+    return [];
+  }
+  function claudeCfg(){var c={mode:'listen',method:'key'};try{var s=JSON.parse(localStorage.getItem('chu.claude'));if(s){if(s.mode==='listen'||s.mode==='window'){c.mode=s.mode;}if(s.method==='key'||s.method==='show'){c.method=s.method;}}}catch(e){}return c;}
+  function claudeSet(o){var c=claudeCfg();for(var k in o){c[k]=o[k];}try{localStorage.setItem('chu.claude',JSON.stringify(c));}catch(e){}}
+  function setActiveLocal(zone,pkg){emb.zones.forEach(function(z){if(z.zone===zone){z.active=(z.pkg===pkg);}});embClasses();}
+  function zoneActive(zn){var a='';emb.zones.forEach(function(z){if(z.zone===zn&&z.active){a=z.pkg;}});return a;}
+  function showApp(pkg){
+    var e=embFind(pkg);if(!e){return;}
+    var cur=zoneActive(e.zone);
+    if(cur&&cur!==pkg){hist[e.zone]=hist[e.zone].filter(function(p){return p!==cur;});hist[e.zone].push(cur);}
+    hist[e.zone]=hist[e.zone].filter(function(p){return p!==pkg;});
+    A.embedActivate(pkg);setActiveLocal(e.zone,pkg);
+    if(e.zone==='media'){selectAppTab();}
+  }
+  // Tapping the app that is showing goes back to the one that was there before, so the window never sits empty.
+  function hideApp(pkg){
+    var e=embFind(pkg);if(!e){return;}
+    var h=hist[e.zone],prev='';
+    while(h.length&&!prev){var p=h.pop();if(p!==pkg&&embFind(p)){prev=p;}}
+    if(prev){A.embedActivate(prev);setActiveLocal(e.zone,prev);}
+    else{A.embedDeactivate(e.zone);setActiveLocal(e.zone,'');}
+  }
+  function openApp(pkg){
+    if(embFind(pkg)){showApp(pkg);return;}
+    if(emb.state!==2){say('Shizuku is not running, opening full screen');A.launch(pkg);return;}
+    var zone=embCfg().zone;
+    emb.zones.push({zone:zone,pkg:pkg,display:-1,note:'',active:false});
+    A.embedAdd(zone,pkg);
+    setTimeout(function(){showApp(pkg);embRefresh();},250);
+  }
+  function embTap(pkg){
     var e=embFind(pkg);
-    if(!e){
-      var c=embCfg();
-      if(!c.auto){return false;}
-      if(emb.state!==2){say('Shizuku is not running, opening full screen');A.launch(pkg);return true;}
-      A.embedAdd(c.zone,pkg);
-      setTimeout(function(){var zz=A.embedActivate(pkg);if(zz==='media'){selectAppTab();}embRefresh();},250);
-      return true;
-    }
-    if(e.active){A.embedDeactivate(e.zone);}
-    else{if(emb.state!==2){say('Shizuku is not running: start it first');}var z2=A.embedActivate(pkg);if(z2==='media'){selectAppTab();}}
-    setTimeout(embRefresh,150);
+    if(e&&e.active){hideApp(pkg);}
+    else{if(e&&emb.state!==2){say('Shizuku is not running: start it first');}openApp(pkg);}
+    setTimeout(embRefresh,200);
+  }
+  window.chuAct=function(it,pk){
+    if(it.a==='claude'){var cc=claudeCfg();if(cc.mode==='listen'){A.assistNow(cc.method);return true;}}
+    if(it.a!=='win'&&it.a!=='open'&&it.a!=='claude'){return false;}
+    var list=appsOf(it);
+    if(!list.length){say('Choose an app for this button: Settings > Apps & taskbar');return true;}
+    var pkg=(it.last&&list.indexOf(it.last)>-1)?it.last:list[0];
+    if(it.last!==pkg&&list.length>1){it.last=pkg;if(window.chuCtx){window.chuCtx.save();}}
+    embTap(pkg);
     return true;
   };
+  function itemById(id){var c=window.chuCtx;if(!c){return null;}var t=c.get().tbi;for(var i=0;i<t.length;i++){if(t[i].id===id){return t[i];}}return null;}
+  function pickFromGroup(it){
+    var p=document.getElementById('pick');if(!p){return;}
+    p.textContent='';var c=document.createElement('div');c.className='pickc';
+    var t=document.createElement('b');t.textContent='Open which app?';c.appendChild(t);
+    var l=document.createElement('div');l.className='plist';
+    appsOf(it).forEach(function(pkg){
+      var r=document.createElement('button');r.type='button';r.className='prow';r.textContent=labelOf(pkg)+(it.last===pkg?'  (last used)':'');
+      r.addEventListener('click',function(){p.hidden=true;it.last=pkg;window.chuCtx.save();openApp(pkg);});
+      l.appendChild(r);
+    });
+    c.appendChild(l);
+    var cl=document.createElement('button');cl.type='button';cl.className='b';cl.textContent='Cancel';cl.addEventListener('click',function(){p.hidden=true;});c.appendChild(cl);
+    p.appendChild(c);p.hidden=false;
+  }
+  // Hold a button with two or more apps for 2 seconds to choose another one.
+  (function(){
+    var strip=document.getElementById('strip'),holdT=null,suppress=false;
+    if(!strip){return;}
+    function clearHold(){if(holdT){clearTimeout(holdT);holdT=null;}Array.prototype.forEach.call(strip.querySelectorAll('.chu-hold'),function(b){b.classList.remove('chu-hold');});}
+    strip.addEventListener('pointerdown',function(e){
+      var b=e.target.closest?e.target.closest('.ic'):null;if(!b){return;}
+      var it=itemById(b.getAttribute('data-id'));if(!it||appsOf(it).length<2){return;}
+      b.classList.add('chu-hold');
+      holdT=setTimeout(function(){holdT=null;b.classList.remove('chu-hold');suppress=true;pickFromGroup(it);},2000);
+    });
+    ['pointerup','pointercancel','pointerleave'].forEach(function(ev){strip.addEventListener(ev,function(){clearHold();if(suppress){setTimeout(function(){suppress=false;},500);}});});
+    strip.addEventListener('click',function(e){if(suppress){suppress=false;e.stopPropagation();e.preventDefault();}},true);
+    strip.addEventListener('contextmenu',function(e){e.preventDefault();});
+  })();
   embRefresh();
   setInterval(function(){try{A.embedTick();}catch(e){}embRefresh();embDecorate();},2000);
   setInterval(function(){
@@ -2756,28 +2840,113 @@ EXTRAS_JS = r'''(function(){
     });
   },350);
 
-  window.chuUI.embed=function(g,H){
-    var st=H.mk('div','hint',''),box=H.mk('div',null),zone=embCfg().zone;
-    function stText(){return emb.state===2?(emb.svc?'Shizuku: connected.':'Shizuku: ready, connecting\u2026'):(emb.state===1?'Shizuku is running, but CHU needs your permission.':'Shizuku is not running.');}
-    function render(){
-      embRefresh();st.textContent=stText();box.textContent='';
-      if(!emb.zones.length){box.appendChild(H.mk('div','hint','No apps yet. Tap an app on the taskbar and it is added automatically, or add one below.'));}
-      emb.zones.forEach(function(z){
-        var row=H.mk('div','erow');
-        row.appendChild(H.mk('span',null,z.pkg));
-        row.appendChild(H.sel(ZONES2,z.zone,function(v){A.embedAdd(v,z.pkg);setTimeout(render,500);}));
-        row.appendChild(H.btn('Restart',function(){A.embedRestart(z.pkg);}));
-        row.appendChild(H.btn('Remove',function(){A.embedRemove(z.pkg);setTimeout(render,400);}));
-        box.appendChild(row);
-      });
-    }
+  function zoneOfPkg(p){var e=embFind(p);return e?e.zone:embCfg().zone;}
+  function kindText(it){
+    if(it.a==='focus'){return 'Opens the list of all apps';}
+    if(it.a==='mode'){return 'Switches between day and night';}
+    if(it.a==='settings'){return 'Opens Settings (this button always stays)';}
+    if(it.a==='full'){return 'Full screen on and off';}
+    return 'Opens a link';
+  }
+  window.chuUI.apps=function(g,H){
+    var ctx=window.chuCtx;if(!ctx){return;}
+    var st=H.mk('div','hint',''),list=H.mk('div',null);
+    function stText(){return emb.state===2?(emb.svc?'Shizuku: connected.':'Shizuku: ready, connecting\u2026'):(emb.state===1?'Shizuku is running, but CHU needs your permission.':'Shizuku is not running. Start it (wireless debugging) so apps can open inside the dashboard.');}
+    embRefresh();st.textContent=stText();
     g.appendChild(st);
     g.appendChild(H.btn('Allow Shizuku access',function(){A.embedPermission();}));
+    g.appendChild(H.mk('div','hint','Each row is a button on the taskbar. Choose the window its app opens in. Give one button two or more apps (for example Waze and Google Maps): tap it for the one you used last, or hold it for 2 seconds to pick another. Tap an app that is showing to go back to the one before it.'));
+    function done(){ctx.save();ctx.strip();}
+    function move(i,d){var t=ctx.get().tbi,j=i+d;if(j<0||j>=t.length){return;}var x=t[i];t[i]=t[j];t[j]=x;done();render();}
+    function row(it,i){
+      var ed=H.mk('div','ed'),top=H.mk('div','erow');
+      var nm=document.createElement('input');nm.className='in';nm.type='text';nm.value=it.n||'';nm.placeholder='Button name';
+      nm.addEventListener('input',function(){it.n=nm.value;done();});
+      top.appendChild(nm);
+      top.appendChild(H.btn('\u2191',function(){move(i,-1);}));
+      top.appendChild(H.btn('\u2193',function(){move(i,1);}));
+      if(it.a!=='settings'){top.appendChild(H.btn('\u00d7',function(){ctx.get().tbi.splice(i,1);done();render();}));}
+      ed.appendChild(top);
+      var ir=H.mk('div','erow');ir.appendChild(H.mk('span',null,'Icon'));
+      ir.appendChild(H.sel(ctx.icons.map(function(k){return [k,k];}),it.ic,function(v){it.ic=v;it.img='';done();}));
+      ed.appendChild(ir);
+      var isApp=(it.a==='win'||it.a==='open'||it.a==='claude');
+      if(!isApp){ed.appendChild(H.mk('div','hint',kindText(it)));return ed;}
+      appsOf(it).forEach(function(pkg){
+        var r=H.mk('div','erow');
+        r.appendChild(H.mk('span',null,labelOf(pkg)));
+        r.appendChild(H.sel(ZONES2,zoneOfPkg(pkg),function(v){A.embedAdd(v,pkg);setTimeout(embRefresh,300);}));
+        if(it.a!=='claude'){r.appendChild(H.btn('Remove',function(){it.apps=appsOf(it).filter(function(q){return q!==pkg;});it.v=it.apps[0]||'';if(it.last===pkg){it.last='';}done();render();}));}
+        ed.appendChild(r);
+      });
+      if(it.a==='claude'){
+        var cc=claudeCfg();
+        ed.appendChild(H.field('When tapped',H.sel([['listen','Start listening (like holding the power button)'],['window','Open Claude in a window']],cc.mode,function(v){claudeSet({mode:v});})));
+        ed.appendChild(H.field('If it does not listen, try',H.sel([['key','Assistant key'],['show','Show assistant']],cc.method,function(v){claudeSet({method:v});})));
+        ed.appendChild(H.mk('div','hint','Listening needs Claude set as your default assistant in Android. The window option keeps one running Claude conversation in the window you chose above.'));
+      }else{
+        ed.appendChild(H.btn('+ Add app to this button',function(){
+          H.pick(function(a){
+            var cur=appsOf(it).slice();if(cur.indexOf(a.t)<0){cur.push(a.t);}
+            it.apps=cur;it.v=cur[0];it.a='win';
+            if(!embFind(a.t)){A.embedAdd(embCfg().zone,a.t);setTimeout(embRefresh,300);}
+            if(!it.n||it.n==='New'){it.n=a.n;}
+            done();render();
+          });
+        }));
+      }
+      return ed;
+    }
+    function render(){list.textContent='';ctx.get().tbi.forEach(function(it,i){list.appendChild(row(it,i));});}
+    g.appendChild(list);
+    g.appendChild(H.btn('+ Add taskbar button',function(){ctx.get().tbi.push({id:'c'+Date.now(),n:'New',a:'win',v:'',apps:[],ic:'grid'});done();render();}));
+    g.appendChild(H.field('New apps open in',H.sel(ZONES2,embCfg().zone,function(v){embCfgSet({zone:v});})));
+    render();
+  };
+
+  window.chuUI.radio=function(g,H){
+    var ctx=window.chuCtx;if(!ctx){return;}
+    var box=H.mk('div',null),res=H.mk('div',null),status=H.mk('div','hint','');
+    function stations(){return ctx.get().st.split('\n').map(function(l){var p=l.split('|');return {n:(p[0]||'').trim(),u:p.slice(1).join('|').trim()};}).filter(function(x){return x.n;});}
+    function write(a){ctx.get().st=a.map(function(x){return x.n+(x.u?' | '+x.u:'');}).join('\n');ctx.save();ctx.media();render();}
+    function render(){
+      box.textContent='';var a=stations();
+      if(!a.length){box.appendChild(H.mk('div','hint','No stations yet. Search for one below.'));}
+      a.forEach(function(s,i){
+        var r=H.mk('div','erow');
+        r.appendChild(H.mk('span',null,s.n+(s.u?'':'  (looks up by name, may not work)')));
+        r.appendChild(H.btn('\u2191',function(){if(i>0){var t=a[i];a[i]=a[i-1];a[i-1]=t;write(a);}}));
+        r.appendChild(H.btn('\u2193',function(){if(i<a.length-1){var t=a[i];a[i]=a[i+1];a[i+1]=t;write(a);}}));
+        r.appendChild(H.btn('\u00d7',function(){a.splice(i,1);write(a);}));
+        box.appendChild(r);
+      });
+    }
+    var bases=['https://de1.api.radio-browser.info','https://nl1.api.radio-browser.info','https://at1.api.radio-browser.info'];
+    function rb(name,i,ok,fail){
+      var cc=ctx.get().rcc;
+      fetch(bases[i]+'/json/stations/search?name='+encodeURIComponent(name)+(cc?'&countrycode='+cc:'')+'&hidebroken=true&order=clickcount&reverse=true&limit=20')
+        .then(function(r){if(!r.ok){throw 0;}return r.json();}).then(ok)
+        .catch(function(){if(i+1<bases.length){rb(name,i+1,ok,fail);}else{fail();}});
+    }
+    var q=document.createElement('input');q.className='in';q.type='search';q.placeholder='Station name, e.g. Triple M';
+    function search(){
+      var name=q.value.trim();if(!name){return;}
+      status.textContent='Searching\u2026';res.textContent='';
+      rb(name,0,function(list){
+        list=list.filter(function(x){return x.url_resolved;});
+        status.textContent=list.length?'Tap a station to add it:':'Nothing found. Try a shorter name, or another country below.';
+        list.forEach(function(x){
+          var b=H.mk('button','prow',x.name.trim()+'  \u00b7  '+(x.bitrate?x.bitrate+'k ':'')+(x.codec||'')+(x.state?'  \u00b7  '+x.state:''));b.type='button';
+          b.addEventListener('click',function(){var a=stations();a.push({n:x.name.trim(),u:x.url_resolved});write(a);H.toast('Added '+x.name.trim());});
+          res.appendChild(b);
+        });
+      },function(){status.textContent='Search failed. Check the internet connection.';});
+    }
+    q.addEventListener('keydown',function(e){if(e.key==='Enter'){search();}});
+    g.appendChild(H.mk('div','hint','These are the buttons on the Radio tab. Search for a station, tap the right one, and it is added with its working link. Use the arrows to reorder and \u00d7 to remove.'));
     g.appendChild(box);
-    g.appendChild(H.field('Open new apps in',H.sel(ZONES2,zone,function(v){zone=v;embCfgSet({zone:v});})));
-    g.appendChild(H.check('Open taskbar apps inside the dashboard automatically',function(){return embCfg().auto;},function(v){embCfgSet({auto:v});}));
-    g.appendChild(H.btn('Add an app\u2026',function(){H.pick(function(a){A.embedAdd(zone,a.t);H.toast('Added '+a.n);setTimeout(render,500);});}));
-    g.appendChild(H.mk('div','hint','Each app opens in the window you choose. Several apps can share a window (for example Spotify and Claude in the Media window): tap an app on the taskbar to show it, tap it again to hide it. The tablet Back button goes to the app you touched last. Shizuku must be running (start it with wireless debugging after each reboot).'));
+    g.appendChild(q);g.appendChild(H.btn('Search',search));g.appendChild(status);g.appendChild(res);
+    g.appendChild(H.field('Search in',H.sel([['AU','Australia'],['NZ','New Zealand'],['US','United States'],['GB','United Kingdom'],['CA','Canada']],ctx.get().rcc||'AU',function(v){ctx.get().rcc=v;ctx.save();})));
     render();
   };
 
@@ -2843,7 +3012,7 @@ EXTRAS_JS = r'''(function(){
 
   // ===== panels, sliders =====
   var st0=document.createElement('style');
-  st0.textContent='body.chu-blank #w-map .fill{visibility:hidden}body.chu-blank #w-media .embed{visibility:hidden}input[type=range]{touch-action:pan-y}.sl{touch-action:pan-y}';
+  st0.textContent='body.chu-blank #w-map .fill{visibility:hidden}body.chu-blank #w-media .embed{visibility:hidden}input[type=range]{touch-action:pan-y}.sl{touch-action:pan-y}@keyframes chuhold{from{box-shadow:inset 0 0 0 0 var(--amber)}to{box-shadow:inset 0 0 0 7px var(--amber)}}.ic.chu-hold{animation:chuhold 2s linear forwards}';
   document.head.appendChild(st0);
   function prevOn(){try{return localStorage.getItem('chu.preview')==='1';}catch(e){return false;}}
   function prevApply(){document.body.classList.toggle('chu-blank',!prevOn());}
@@ -2855,7 +3024,7 @@ EXTRAS_JS = r'''(function(){
 })();
 '''
 
-SETTINGS_PATCH = r'''if(APP&&window.chuUI){var H={btn:btn,mk:mk,sel:sel,field:field,check:check,toast:toast,slider:slider,pick:pickApp};g=grp(body,'EMBEDDED APPS');window.chuUI.embed(g,H);g=grp(body,'PANEL PREVIEWS');window.chuUI.panels(g,H);g=grp(body,'WIDGETS');window.chuUI.widgets(g,H);g=grp(body,'START-UP');window.chuUI.startup(g,H);g=grp(body,'LOGS & DIAGNOSTICS');window.chuUI.logs(g,H);}'''
+SETTINGS_PATCH = r'''if(APP&&window.chuUI){var H={btn:btn,mk:mk,sel:sel,field:field,check:check,toast:toast,slider:slider,pick:pickApp};g=grp(body,'PANEL PREVIEWS');window.chuUI.panels(g,H);g=grp(body,'WIDGETS');window.chuUI.widgets(g,H);g=grp(body,'MEDIA BUTTONS',['mb']);mediaEditor(g);g=grp(body,'INFO PAGES',['sp']);pageEditor(g);g=grp(body,'EXTRAS');g.appendChild(check('Follow GPS for place name, weather and map',function(){return SET.follow;},function(v){SET.follow=v;}));g.appendChild(check('Keep the screen on while the dashboard is open',function(){return SET.awake;},function(v){SET.awake=v;if(v)keepAwake();else if(wl){try{wl.release();}catch(e){}}}));g.appendChild(check('Lock Settings while the car is moving',function(){return SET.lockon;},function(v){SET.lockon=v;}));g.appendChild(slider('Lock above',5,60,'km/h',function(){return SET.lockspd;},function(v){SET.lockspd=v;},10));g.appendChild(btn('Reset trip distance',function(){S.trip=0;renderInfo();toast('Trip reset');}));g=grp(body,'LOGS & DIAGNOSTICS');window.chuUI.logs(g,H);}'''
 
 KEYSTORE_B64 = '''MIIKZgIBAzCCChAGCSqGSIb3DQEHAaCCCgEEggn9MIIJ+TCCBcAGCSqGSIb3DQEHAaCCBbEEggWt\
 MIIFqTCCBaUGCyqGSIb3DQEMCgECoIIFQDCCBTwwZgYJKoZIhvcNAQUNMFkwOAYJKoZIhvcNAQUM\
@@ -2921,7 +3090,19 @@ def patch_html(src, old, new):
 
 with open("index.html", encoding="utf-8") as f:
     html = f.read()
-html = patch_html(html, "var VER='Alpha 3.1'", "var VER='Alpha 3.8'")
+html = patch_html(html, "var VER='Alpha 3.1'", "var VER='Alpha 3.9'")
+BASIC_NEW = r"""g=grp(body,'LAYOUT',['layout']);secSelects(g);
+      if(window.chuUI&&window.chuUI.apps){
+        var HB={btn:btn,mk:mk,sel:sel,field:field,check:check,toast:toast,slider:slider,pick:pickApp};
+        g=grp(body,'APPS & TASKBAR');window.chuUI.apps(g,HB);
+        g=grp(body,'RADIO STATIONS');window.chuUI.radio(g,HB);
+        g=grp(body,'START-UP');window.chuUI.startup(g,HB);
+      }else{
+        g=grp(body,'TASKBAR',['tbi']);taskEditor(g);
+        g=grp(body,'MEDIA',['mb','st']);mediaEditor(g);
+      }
+      """
+
 EXTRA_PATCHES = [
     (r"""if(SET.asrc==='light'&&APP&&LUX>=0)return LUX<SET.lux;""",
      r"""if(SET.asrc==='light'&&APP&&LUX>=0)return window.chuLux?window.chuLux(LUX,SET):LUX<SET.lux;"""),
@@ -2947,10 +3128,25 @@ EXTRA_PATCHES = [
      r"""if(window.chuUI&&window.chuUI.luxBasic){var H0={mk:mk,look:applyLook};if(SET.asrc==='light'&&APP)window.chuUI.luxBasic(g,H0);if(SET.asrc==='sun')window.chuUI.sunBasic(g,H0);}"""),
     (r"""return n<a||n>=b;""", r"""var D=window.chuSunDelay?window.chuSunDelay():0;return n<a+D||n>=b+D;"""),
     (r"""lw:32,th:28,""", r"""lw:32,th:20,"""),
+    (r"""lay.forEach(function(id,n){g.appendChild(slider('Border, section '+(n+1),0,10,'px',function(){return SET.bw[n];},function(v){SET.bw[n]=v;},1));});""", r""""""),
+    (r"""function saveS(){try{localStorage.setItem('dash.set2',JSON.stringify(SET));}catch(e){}}""", r"""function saveS(){try{localStorage.setItem('dash.set2',JSON.stringify(SET));}catch(e){}}window.chuCtx={get:function(){return SET;},save:saveS,strip:function(){renderStrip();},media:function(){buildMedia();},icons:ICN};"""),
     (r"""function(v){SET.th=v;},28));""", r"""function(v){SET.th=v;},20));"""),
 ]
 for _o, _n in EXTRA_PATCHES:
     html = patch_html(html, _o, _n)
+
+
+def cut_html(src, a, b, new):
+    i = src.find(a)
+    j = src.find(b, i + 1) if i >= 0 else -1
+    if i < 0 or j < 0:
+        print("WARNING: could not restructure settings at:", a[:50])
+        return src
+    return src[:i] + new + src[j:]
+
+
+html = cut_html(html, "g=grp(body,'LAYOUT',['layout']);secSelects(g);", "g=grp(body,'RESET');g.appendChild(btn('Reset all settings to default',resetAll));\n    }else{", BASIC_NEW)
+html = cut_html(html, "g=grp(body,'AUDIO');", "g=grp(body,'BACKUP & UPDATES');", "")
 html = patch_html(html, "g=grp(body,'BACKUP & UPDATES');", SETTINGS_PATCH + "g=grp(body,'BACKUP & UPDATES');")
 html = patch_html(html, "</body>", '<script src="extras.js"></script>\n</body>')
 with open(os.path.join(assets, "index.html"), "w", encoding="utf-8") as f:
