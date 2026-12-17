@@ -43,8 +43,8 @@ android {
         applicationId 'com.customheadunit.app'
         minSdk 26
         targetSdk 34
-        versionCode 9
-        versionName '3.6-alpha'
+        versionCode 10
+        versionName '3.7-alpha'
     }
     signingConfigs {
         debug {
@@ -460,6 +460,9 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
+        if (embed != null && embed.sendBack()) {
+            return;
+        }
         moveTaskToBack(true);
     }
 
@@ -884,13 +887,23 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
-        public void embedRemove(final String zone) {
+        public void embedRemove(final String pkg) {
             runOnUiThread(new Runnable() {
                 @Override
                 public void run() {
-                    embed.remove(zone);
+                    embed.remove(pkg);
                 }
             });
+        }
+
+        @JavascriptInterface
+        public String embedActivate(String pkg) {
+            return embed.activate(pkg);
+        }
+
+        @JavascriptInterface
+        public void embedDeactivate(String zone) {
+            embed.deactivate(zone);
         }
 
         @JavascriptInterface
@@ -904,18 +917,8 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
-        public void embedKey(String zone, int keyCode) {
-            embed.key(zone, keyCode);
-        }
-
-        @JavascriptInterface
-        public void embedText(String zone, String text) {
-            embed.text(zone, text);
-        }
-
-        @JavascriptInterface
-        public void embedRestart(String zone) {
-            embed.restart(zone);
+        public void embedRestart(String pkg) {
+            embed.restart(pkg);
         }
 
         @JavascriptInterface
@@ -1953,16 +1956,18 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import rikka.shizuku.Shizuku;
 
-// Shows real apps (Waze, Spotify...) inside dashboard zones: each app runs on a hidden virtual screen that
-// Shizuku lets us create, and that screen is drawn into a SurfaceView placed over the zone.
+// Shows real apps inside dashboard zones. Each app runs on its own hidden virtual screen (made possible by
+// Shizuku) and that screen is drawn into a SurfaceView over the zone. A zone can hold several apps; one is shown.
 public final class Embed {
     private static final int VERSION = 1;
     private final Activity act;
     private final FrameLayout root;
     private final SharedPreferences prefs;
     private final Map<String, Zone> zones = new ConcurrentHashMap<String, Zone>();
+    private final Map<String, String> active = new ConcurrentHashMap<String, String>();
     private final ExecutorService exec = Executors.newSingleThreadExecutor();
     private volatile IBinder svc;
+    private volatile String lastTouch = "";
     private boolean binding;
 
     private static final class Zone {
@@ -2008,7 +2013,7 @@ public final class Embed {
     public Embed(Activity act, FrameLayout root) {
         this.act = act;
         this.root = root;
-        this.prefs = act.getSharedPreferences("chu_embed", Context.MODE_PRIVATE);
+        this.prefs = act.getSharedPreferences("chu_embed2", Context.MODE_PRIVATE);
     }
 
     public int state() {
@@ -2031,12 +2036,7 @@ public final class Embed {
     }
 
     public boolean hasPkg(String pkg) {
-        for (Zone z : zones.values()) {
-            if (z.pkg.equals(pkg)) {
-                return true;
-            }
-        }
-        return false;
+        return zones.containsKey(pkg);
     }
 
     public String statusJson() throws Exception {
@@ -2051,6 +2051,7 @@ public final class Embed {
             e.put("pkg", z.pkg);
             e.put("display", z.displayId);
             e.put("note", z.note);
+            e.put("active", z.pkg.equals(active.get(z.zone)));
             a.put(e);
         }
         o.put("zones", a);
@@ -2058,14 +2059,29 @@ public final class Embed {
     }
 
     public void restoreAll() {
+        SharedPreferences old = act.getSharedPreferences("chu_embed", Context.MODE_PRIVATE);
+        if (!old.getAll().isEmpty()) {
+            for (Map.Entry<String, ?> en : old.getAll().entrySet()) {
+                String zone = en.getKey();
+                String pkg = String.valueOf(en.getValue());
+                prefs.edit().putString(pkg, zone).putString("@active:" + zone, pkg).apply();
+            }
+            old.edit().clear().apply();
+        }
         for (Map.Entry<String, ?> en : prefs.getAll().entrySet()) {
-            add(en.getKey(), String.valueOf(en.getValue()));
+            String k = en.getKey();
+            String v = String.valueOf(en.getValue());
+            if (k.startsWith("@active:")) {
+                active.put(k.substring(8), v);
+            } else {
+                add(k, v);
+            }
         }
     }
 
     public void add(String zone, String pkg) {
-        remove(zone);
-        prefs.edit().putString(zone, pkg).apply();
+        remove(pkg);
+        prefs.edit().putString(pkg, zone).apply();
         Zone z = new Zone();
         z.zone = zone;
         z.pkg = pkg;
@@ -2074,15 +2090,19 @@ public final class Embed {
         z.view.getHolder().addCallback(z.view);
         z.view.setVisibility(View.GONE);
         root.addView(z.view, new FrameLayout.LayoutParams(1, 1));
-        zones.put(zone, z);
+        zones.put(pkg, z);
         HLog.w("embed", "added " + pkg + " to zone " + zone);
     }
 
-    public void remove(String zone) {
-        final Zone z = zones.remove(zone);
-        prefs.edit().remove(zone).apply();
+    public void remove(String pkg) {
+        final Zone z = zones.remove(pkg);
+        prefs.edit().remove(pkg).apply();
         if (z == null) {
             return;
+        }
+        if (pkg.equals(active.get(z.zone))) {
+            active.remove(z.zone);
+            prefs.edit().remove("@active:" + z.zone).apply();
         }
         root.removeView(z.view);
         final int id = z.displayId;
@@ -2105,7 +2125,25 @@ public final class Embed {
                 }
             });
         }
-        HLog.w("embed", "removed zone " + zone);
+        HLog.w("embed", "removed " + pkg);
+    }
+
+    // Choose which app a zone shows. Returns the zone name, or "" if the app is not set up.
+    public String activate(String pkg) {
+        Zone z = zones.get(pkg);
+        if (z == null) {
+            return "";
+        }
+        active.put(z.zone, pkg);
+        prefs.edit().putString("@active:" + z.zone, pkg).apply();
+        HLog.w("embed", "showing " + pkg + " in " + z.zone);
+        return z.zone;
+    }
+
+    public void deactivate(String zone) {
+        active.remove(zone);
+        prefs.edit().remove("@active:" + zone).apply();
+        HLog.w("embed", "zone " + zone + " cleared");
     }
 
     public void tick() {
@@ -2139,41 +2177,44 @@ public final class Embed {
 
     // Called from the page every few hundred ms with the zone's position, in CSS pixels.
     public void rect(String zone, int l, int t, int r, int b, boolean vis) {
-        Zone z = zones.get(zone);
-        if (z == null) {
-            return;
-        }
         float d = act.getResources().getDisplayMetrics().density;
         int left = Math.round(l * d);
         int top = Math.round(t * d);
         int w = Math.round((r - l) * d);
         int h = Math.round((b - t) * d);
-        if (!vis || w < 64 || h < 64) {
-            if (z.view.getVisibility() != View.GONE) {
-                z.view.setVisibility(View.GONE);
+        String shown = active.get(zone);
+        for (Zone z : zones.values()) {
+            if (!z.zone.equals(zone)) {
+                continue;
             }
-            return;
-        }
-        String key = left + "," + top + "," + w + "," + h;
-        if (!key.equals(z.lastRect)) {
-            z.lastRect = key;
-            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(w, h);
-            lp.leftMargin = left;
-            lp.topMargin = top;
-            z.view.setLayoutParams(lp);
-            boolean first = z.w <= 0;
-            boolean changed = Math.abs(w - z.w) > 8 || Math.abs(h - z.h) > 8;
-            if (first || changed) {
-                z.w = w;
-                z.h = h;
-                z.view.getHolder().setFixedSize(w, h);
-                if (z.displayId >= 0) {
-                    resize(z);
+            boolean on = vis && z.pkg.equals(shown) && w >= 64 && h >= 64;
+            if (!on) {
+                if (z.view.getVisibility() != View.GONE) {
+                    z.view.setVisibility(View.GONE);
+                }
+                continue;
+            }
+            String key = left + "," + top + "," + w + "," + h;
+            if (!key.equals(z.lastRect)) {
+                z.lastRect = key;
+                FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(w, h);
+                lp.leftMargin = left;
+                lp.topMargin = top;
+                z.view.setLayoutParams(lp);
+                boolean first = z.w <= 0;
+                boolean changed = Math.abs(w - z.w) > 8 || Math.abs(h - z.h) > 8;
+                if (first || changed) {
+                    z.w = w;
+                    z.h = h;
+                    z.view.getHolder().setFixedSize(w, h);
+                    if (z.displayId >= 0) {
+                        resize(z);
+                    }
                 }
             }
-        }
-        if (z.view.getVisibility() != View.VISIBLE) {
-            z.view.setVisibility(View.VISIBLE);
+            if (z.view.getVisibility() != View.VISIBLE) {
+                z.view.setVisibility(View.VISIBLE);
+            }
         }
     }
 
@@ -2225,7 +2266,7 @@ public final class Embed {
                 Parcel r = Parcel.obtain();
                 try {
                     d.writeInterfaceToken(VdService.DESC);
-                    d.writeString("CHU-" + z.zone);
+                    d.writeString("CHU-" + z.pkg);
                     d.writeInt(z.w);
                     d.writeInt(z.h);
                     d.writeInt(act.getResources().getDisplayMetrics().densityDpi);
@@ -2322,6 +2363,7 @@ public final class Embed {
         if (b == null || z.displayId < 0 || z.view.getWidth() <= 0 || z.view.getHeight() <= 0) {
             return;
         }
+        lastTouch = z.pkg;
         int act0 = ev.getActionMasked();
         int action;
         if (act0 == MotionEvent.ACTION_DOWN) {
@@ -2353,8 +2395,8 @@ public final class Embed {
         }
     }
 
-    public void key(final String zone, final int keyCode) {
-        final Zone z = zones.get(zone);
+    public void key(final String pkg, final int keyCode) {
+        final Zone z = zones.get(pkg);
         final IBinder b = svc;
         if (z == null || b == null || z.displayId < 0) {
             return;
@@ -2379,34 +2421,27 @@ public final class Embed {
         });
     }
 
-    public void text(final String zone, final String text) {
-        final Zone z = zones.get(zone);
-        final IBinder b = svc;
-        if (z == null || b == null || z.displayId < 0) {
-            return;
-        }
-        exec.execute(new Runnable() {
-            @Override
-            public void run() {
-                Parcel d = Parcel.obtain();
-                Parcel r = Parcel.obtain();
-                try {
-                    d.writeInterfaceToken(VdService.DESC);
-                    d.writeInt(z.displayId);
-                    d.writeString(text);
-                    b.transact(VdService.TEXT, d, r, 0);
-                } catch (Throwable t) {
-                    HLog.w("embed", "text failed: " + t);
-                } finally {
-                    d.recycle();
-                    r.recycle();
+    // The tablet's own Back button goes to the embedded app you touched last.
+    public boolean sendBack() {
+        Zone z = zones.get(lastTouch);
+        if (z == null || z.view.getVisibility() != View.VISIBLE || z.displayId < 0) {
+            z = null;
+            for (Zone q : zones.values()) {
+                if (q.view.getVisibility() == View.VISIBLE && q.displayId >= 0) {
+                    z = q;
+                    break;
                 }
             }
-        });
+        }
+        if (z == null) {
+            return false;
+        }
+        key(z.pkg, 4);
+        return true;
     }
 
-    public void restart(final String zone) {
-        final Zone z = zones.get(zone);
+    public void restart(final String pkg) {
+        final Zone z = zones.get(pkg);
         final IBinder b = svc;
         if (z == null || b == null || z.displayId < 0) {
             return;
@@ -2503,7 +2538,7 @@ FILES['app/src/main/res/drawable/ic_launcher.xml'] = r'''<?xml version="1.0" enc
 EXTRAS_JS = r'''(function(){
   var A=window.Android;
   if(!A){return;}
-  var ZONES=[['navwin','App window zone'],['radar','Weather radar zone'],['apps','Apps zone'],['map','Map zone'],['media','Media zone']];
+  var ZONES=[['media','Media window'],['map','Map window'],['radar','Weather radar zone'],['apps','Apps zone']];
   var cur=[],view=null;
   function parse(s,d){try{return JSON.parse(s);}catch(e){return d;}}
   function refresh(){cur=parse(A.widgetList(),[]);}
@@ -2595,75 +2630,97 @@ EXTRAS_JS = r'''(function(){
     }
   };
 
-  // ===== embedded real apps (Shizuku virtual screens) =====
+  // ===== real apps inside the Map and Media windows (Shizuku virtual screens) =====
   var emb={state:0,svc:false,zones:[]};
-  function embRefresh(){emb=parse(A.embedStatus(),emb);}
-  window.chuEmbedZone=function(pkg){for(var i=0;i<emb.zones.length;i++){if(emb.zones[i].pkg===pkg){return emb.zones[i].zone;}}return '';};
+  var ZONES2=[['media','Media window'],['map','Map window']];
+  function z2name(z){return z==='map'?'Map window':(z==='media'?'Media window':z);}
+  function embFind(pkg){for(var i=0;i<emb.zones.length;i++){if(emb.zones[i].pkg===pkg){return emb.zones[i];}}return null;}
+  function embCfg(){var c={zone:'media',auto:true};try{var s=JSON.parse(localStorage.getItem('chu.emb'));if(s){if(s.zone==='map'||s.zone==='media'){c.zone=s.zone;}if(typeof s.auto==='boolean'){c.auto=s.auto;}}}catch(e){}return c;}
+  function embCfgSet(o){var c=embCfg();for(var k in o){c[k]=o[k];}try{localStorage.setItem('chu.emb',JSON.stringify(c));}catch(e){}}
+  function embClasses(){
+    var m=false,p=false;
+    emb.zones.forEach(function(z){if(z.active){if(z.zone==='media'){m=true;}if(z.zone==='map'){p=true;}}});
+    document.body.classList.toggle('chu-emb-media',m);
+    document.body.classList.toggle('chu-emb-map',p);
+  }
+  function embRefresh(){emb=parse(A.embedStatus(),emb);embClasses();}
+  function say(t){if(window.chuToast){window.chuToast(t);}}
   function embMsg(z){
-    if(emb.state===0){return 'Shizuku is not running. Start it (wireless debugging) and this panel connects by itself.';}
+    if(emb.state===0){return 'Shizuku is not running. Start it (wireless debugging) and this window connects by itself.';}
     if(emb.state===1){return 'Allow Shizuku access: Settings > Advanced > Embedded apps.';}
     if(!emb.svc){return 'Connecting to Shizuku\u2026';}
     return z.note||('Starting '+z.pkg+'\u2026');
   }
-  function buildBar(el,zone){
-    var bar=document.createElement('div');bar.className='chuBar';
-    bar.style.cssText='position:absolute;left:0;right:0;bottom:0;height:52px;display:flex;gap:6px;padding:6px 8px;align-items:center;background:var(--panel);z-index:5';
-    function mkb(t,fn){var b=document.createElement('button');b.type='button';b.className='b sm';b.textContent=t;b.addEventListener('click',fn);return b;}
-    var inp=document.createElement('input');inp.className='in';inp.type='text';inp.placeholder='Tap a field in the app, type here, press Send';inp.style.minHeight='38px';
-    function send(){var v=inp.value;if(v){A.embedText(zone,v);inp.value='';}A.embedKey(zone,66);}
-    bar.appendChild(mkb('Back',function(){A.embedKey(zone,4);}));
-    var ex=el.querySelector('.ex');
-    if(ex){bar.appendChild(mkb('\u2922',function(){ex.click();}));}
-    bar.appendChild(inp);bar.appendChild(mkb('Send',send));
-    inp.addEventListener('keydown',function(e){if(e.key==='Enter'){send();}});
-    el.appendChild(bar);
+  function embDecorate(){
+    ['media','map'].forEach(function(zn){
+      var el=document.getElementById('w-'+zn);if(!el){return;}
+      var a=null;emb.zones.forEach(function(z){if(z.zone===zn&&z.active){a=z;}});
+      var m=el.querySelector('.chuEmbMsg');
+      if(!m){m=document.createElement('div');m.className='chuEmbMsg';m.style.cssText='position:absolute;left:12px;right:12px;top:40%;text-align:center;color:var(--dim);font-size:18px;z-index:1;pointer-events:none';el.appendChild(m);}
+      if(a&&a.display<0){m.textContent=embMsg(a);m.style.display='block';}else{m.style.display='none';}
+    });
   }
-  function embDecorate(z){
-    var el=document.getElementById('w-'+z.zone);if(!el){return;}
-    var m=el.querySelector('.chuEmbMsg');
-    if(!m){m=document.createElement('div');m.className='chuEmbMsg';m.style.cssText='position:absolute;left:12px;right:12px;top:40%;text-align:center;color:var(--dim);font-size:18px;z-index:1';el.appendChild(m);}
-    m.textContent=z.display>=0?'':embMsg(z);m.style.display=z.display>=0?'none':'block';
-    if(!el.querySelector('.chuBar')){buildBar(el,z.zone);}
-  }
+  // A taskbar button for an app opens it in its window. Tap it again to hide it.
+  window.chuAct=function(it,pk){
+    var pkg='';
+    if(it.a==='claude'){pkg='com.anthropic.claude';}else if((it.a==='win'||it.a==='open')&&pk){pkg=pk;}
+    if(!pkg){return false;}
+    var e=embFind(pkg);
+    if(!e){
+      var c=embCfg();
+      if(!c.auto){return false;}
+      if(emb.state!==2){say('Shizuku is not running, opening full screen');A.launch(pkg);return true;}
+      A.embedAdd(c.zone,pkg);
+      setTimeout(function(){A.embedActivate(pkg);embRefresh();},250);
+      return true;
+    }
+    if(e.active){A.embedDeactivate(e.zone);}
+    else{if(emb.state!==2){say('Shizuku is not running: start it first');}A.embedActivate(pkg);}
+    setTimeout(embRefresh,150);
+    return true;
+  };
   embRefresh();
-  setInterval(function(){try{A.embedTick();}catch(e){}embRefresh();emb.zones.forEach(embDecorate);},2000);
+  setInterval(function(){try{A.embedTick();}catch(e){}embRefresh();embDecorate();},2000);
   setInterval(function(){
     var pk=document.getElementById('pick'),blocked=!!(pk&&!pk.hidden);
-    emb.zones.forEach(function(z){
-      var el=document.getElementById('w-'+z.zone),vis=false,r={left:0,top:0,right:0,bottom:0};
+    ['media','map'].forEach(function(zn){
+      if(!emb.zones.some(function(z){return z.zone===zn;})){return;}
+      var el=document.getElementById('w-'+zn),vis=false,r={left:0,top:0,right:0,bottom:0};
       if(el&&!el.hidden&&!blocked){
         var b=el.getBoundingClientRect(),tb=el.querySelector('.tabs'),top=b.top;
-        if(tb){top=tb.getBoundingClientRect().bottom;}
-        if(b.width>100&&b.bottom-top>160){vis=true;r={left:b.left+2,top:top+2,right:b.right-2,bottom:b.bottom-56};}
+        if(tb&&tb.offsetParent!==null){top=tb.getBoundingClientRect().bottom;}
+        if(b.width>100&&b.bottom-top>120){vis=true;r={left:b.left+3,top:top+3,right:b.right-3,bottom:b.bottom-3};}
       }
-      try{A.embedRect(z.zone,Math.round(r.left),Math.round(r.top),Math.round(r.right),Math.round(r.bottom),vis);}catch(e){}
+      try{A.embedRect(zn,Math.round(r.left),Math.round(r.top),Math.round(r.right),Math.round(r.bottom),vis);}catch(e){}
     });
   },350);
 
   window.chuUI.embed=function(g,H){
-    var st=H.mk('div','hint',''),box=H.mk('div',null),zone='map';
+    var st=H.mk('div','hint',''),box=H.mk('div',null),zone=embCfg().zone;
     function stText(){return emb.state===2?(emb.svc?'Shizuku: connected.':'Shizuku: ready, connecting\u2026'):(emb.state===1?'Shizuku is running, but CHU needs your permission.':'Shizuku is not running.');}
     function render(){
       embRefresh();st.textContent=stText();box.textContent='';
-      if(!emb.zones.length){box.appendChild(H.mk('div','hint','No embedded apps yet.'));}
+      if(!emb.zones.length){box.appendChild(H.mk('div','hint','No apps yet. Tap an app on the taskbar and it is added automatically, or add one below.'));}
       emb.zones.forEach(function(z){
         var row=H.mk('div','erow');
-        row.appendChild(H.mk('span',null,z.pkg+' \u2192 '+zname(z.zone)+(z.display>=0?' (running)':'')));
-        row.appendChild(H.btn('Restart',function(){A.embedRestart(z.zone);}));
-        row.appendChild(H.btn('Remove',function(){A.embedRemove(z.zone);setTimeout(render,400);}));
+        row.appendChild(H.mk('span',null,z.pkg));
+        row.appendChild(H.sel(ZONES2,z.zone,function(v){A.embedAdd(v,z.pkg);setTimeout(render,500);}));
+        row.appendChild(H.btn('Restart',function(){A.embedRestart(z.pkg);}));
+        row.appendChild(H.btn('Remove',function(){A.embedRemove(z.pkg);setTimeout(render,400);}));
         box.appendChild(row);
       });
     }
     g.appendChild(st);
     g.appendChild(H.btn('Allow Shizuku access',function(){A.embedPermission();}));
     g.appendChild(box);
-    g.appendChild(H.field('Show app in',H.sel(ZONES,zone,function(v){zone=v;})));
-    g.appendChild(H.btn('Choose app\u2026',function(){H.pick(function(a){A.embedAdd(zone,a.t);H.toast('Added '+a.n);setTimeout(render,500);});}));
-    g.appendChild(H.mk('div','hint','Runs the real app inside that zone. Use Map zone for your navigation app and Media zone for your music app. Close the app elsewhere first. To type, tap a field in the app, type in the bar under it and press Send. Shizuku must be running (start it with wireless debugging after each reboot).'));
+    g.appendChild(H.field('Open new apps in',H.sel(ZONES2,zone,function(v){zone=v;embCfgSet({zone:v});})));
+    g.appendChild(H.check('Open taskbar apps inside the dashboard automatically',function(){return embCfg().auto;},function(v){embCfgSet({auto:v});}));
+    g.appendChild(H.btn('Add an app\u2026',function(){H.pick(function(a){A.embedAdd(zone,a.t);H.toast('Added '+a.n);setTimeout(render,500);});}));
+    g.appendChild(H.mk('div','hint','Each app opens in the window you choose. Several apps can share a window (for example Spotify and Claude in the Media window): tap an app on the taskbar to show it, tap it again to hide it. The tablet Back button goes to the app you touched last. Shizuku must be running (start it with wireless debugging after each reboot).'));
     render();
   };
 
-  // ===== day / night from the light sensor, with a range and a delay =====
+  // ===== day and night =====
   function luxCfg(){var c={n:100,d:180,t:20};try{var s=JSON.parse(localStorage.getItem('chu.lux'));if(s){for(var k in c){if(typeof s[k]==='number'){c[k]=s[k];}}}}catch(e){}if(c.d<c.n){c.d=c.n;}return c;}
   function luxSet(o){var c=luxCfg();for(var k in o){c[k]=o[k];}try{localStorage.setItem('chu.lux',JSON.stringify(c));}catch(e){}}
   var lst={night:null,since:0};
@@ -2677,31 +2734,67 @@ EXTRAS_JS = r'''(function(){
     if(now-lst.since>=c.t*1000){lst.night=want;lst.since=0;}
     return lst.night;
   };
-  window.chuUI.lux=function(g,H){
-    g.appendChild(H.slider('Switch to night below',1,400,' lux',function(){return luxCfg().n;},function(v){luxSet({n:v});},100));
-    g.appendChild(H.slider('Switch back to day above',1,800,' lux',function(){return luxCfg().d;},function(v){luxSet({d:v});},180));
-    g.appendChild(H.slider('Wait before switching',0,180,' s',function(){return luxCfg().t;},function(v){luxSet({t:v});},20));
-    var live=H.mk('div','hint','');g.appendChild(live);
-    function upd(){if(!document.body.contains(live)){return;}var l=-1;try{l=A.lux();}catch(e){}live.textContent='Light now: '+(l<0?'no reading':Math.round(l)+' lux')+'. Between the two levels the mode stays as it is, and a change only happens if the light stays past the level for the wait time (so a cloud or a tree does nothing).';setTimeout(upd,2000);}
-    upd();
-    g.appendChild(H.mk('div','hint','Applies when Basic > Display > Auto uses is set to Light sensor.'));
+  window.chuSunDelay=function(){try{var v=parseInt(localStorage.getItem('chu.sundelay'),10);return isNaN(v)?0:v;}catch(e){return 0;}};
+  function dualRange(min,max,step,lo,hi,cb){
+    var w=document.createElement('div');w.style.cssText='position:relative;height:52px;margin:6px 20px 2px';
+    var tr=document.createElement('div');tr.style.cssText='position:absolute;left:0;right:0;top:23px;height:6px;border-radius:3px;background:var(--edge)';
+    var fl=document.createElement('div');fl.style.cssText='position:absolute;top:23px;height:6px;border-radius:3px;background:var(--amber)';
+    function handle(t){var h=document.createElement('div');h.textContent=t;h.style.cssText='position:absolute;top:8px;width:36px;height:36px;margin-left:-18px;border-radius:50%;background:var(--amber);color:var(--on);display:flex;align-items:center;justify-content:center;font-weight:700;font-size:22px;touch-action:none;cursor:pointer';return h;}
+    var h1=handle('\u2039'),h2=handle('\u203a');
+    w.appendChild(tr);w.appendChild(fl);w.appendChild(h1);w.appendChild(h2);
+    function pct(v){return (v-min)/(max-min)*100;}
+    function draw(){h1.style.left=pct(lo)+'%';h2.style.left=pct(hi)+'%';fl.style.left=pct(lo)+'%';fl.style.width=(pct(hi)-pct(lo))+'%';}
+    function bind(h,isLo){
+      h.addEventListener('pointerdown',function(e){h.setPointerCapture(e.pointerId);e.preventDefault();});
+      h.addEventListener('pointermove',function(e){
+        if(!h.hasPointerCapture(e.pointerId)){return;}
+        var r=tr.getBoundingClientRect(),f=(e.clientX-r.left)/r.width;f=Math.max(0,Math.min(1,f));
+        var v=Math.round((min+f*(max-min))/step)*step;
+        if(isLo){lo=Math.min(v,hi);}else{hi=Math.max(v,lo);}
+        draw();cb(lo,hi);
+      });
+    }
+    bind(h1,true);bind(h2,false);draw();
+    return w;
+  }
+  function delayRow(H,label,unit,max,get,set){
+    var row=H.mk('div','cr');row.appendChild(H.mk('span',null,label));
+    var w=H.mk('div','sl'),r=document.createElement('input'),n=document.createElement('input');
+    r.type='range';r.min=0;r.max=max;r.value=get();
+    n.type='number';n.className='in';n.min=0;n.max=max;n.value=get();n.style.maxWidth='90px';
+    r.addEventListener('input',function(){n.value=r.value;set(+r.value);});
+    n.addEventListener('change',function(){var v=Math.max(0,Math.min(max,Math.round(+n.value||0)));n.value=v;r.value=v;set(v);});
+    w.appendChild(r);w.appendChild(n);w.appendChild(H.mk('span','val',unit));row.appendChild(w);return row;
+  }
+  window.chuUI.luxBasic=function(g,H){
+    var c=luxCfg();
+    g.appendChild(H.mk('div','hint','Light sensor. Drag the left handle to set how dark it must get before night mode starts. Drag the right handle to set how bright it must get before day mode comes back. Between the handles nothing changes. The delay is how long the light must stay past a handle before the mode switches (0 = straight away), so a passing cloud or tree does nothing.'));
+    var read=H.mk('div','hint','');
+    function txt(lo,hi){read.textContent='Night below '+lo+' lux \u00b7 Day above '+hi+' lux'+(function(){var l=-1;try{l=A.lux();}catch(e){}return l<0?'':'  (light now: '+Math.round(l)+')';})();}
+    g.appendChild(dualRange(0,600,5,c.n,c.d,function(lo,hi){luxSet({n:lo,d:hi});txt(lo,hi);H.look();}));
+    txt(c.n,c.d);g.appendChild(read);
+    g.appendChild(delayRow(H,'Delay',' sec',300,function(){return luxCfg().t;},function(v){luxSet({t:v});}));
+  };
+  window.chuUI.sunBasic=function(g,H){
+    g.appendChild(delayRow(H,'Delay',' min',120,function(){return window.chuSunDelay();},function(v){try{localStorage.setItem('chu.sundelay',String(v));}catch(e){}H.look();}));
+    g.appendChild(H.mk('div','hint','Night starts this many minutes after sunset, and day this many minutes after sunrise. Leave at 0 for exactly sunrise and sunset.'));
   };
 
-  // ===== blank panels until the user chooses their own apps =====
+  // ===== panels, sliders =====
   var st0=document.createElement('style');
-  st0.textContent='body.chu-blank #w-map .fill{visibility:hidden}body.chu-blank #w-media .embed{visibility:hidden}';
+  st0.textContent='body.chu-blank #w-map .fill{visibility:hidden}body.chu-blank #w-media .embed{visibility:hidden}body.chu-emb-media #w-media .tabs,body.chu-emb-media #w-media .body{display:none}input[type=range]{touch-action:pan-y}.sl{touch-action:pan-y}';
   document.head.appendChild(st0);
   function prevOn(){try{return localStorage.getItem('chu.preview')==='1';}catch(e){return false;}}
   function prevApply(){document.body.classList.toggle('chu-blank',!prevOn());}
   prevApply();
   window.chuUI.panels=function(g,H){
     g.appendChild(H.check('Show the built-in map and Spotify previews',function(){return prevOn();},function(v){try{localStorage.setItem('chu.preview',v?'1':'0');}catch(e){}prevApply();}));
-    g.appendChild(H.mk('div','hint','Off by default: those panels stay blank until you put your own apps in them (Embedded apps above).'));
+    g.appendChild(H.mk('div','hint','Off by default: those panels stay blank until you put your own apps in them.'));
   };
 })();
 '''
 
-SETTINGS_PATCH = r'''if(APP&&window.chuUI){var H={btn:btn,mk:mk,sel:sel,field:field,check:check,toast:toast,slider:slider,pick:pickApp};g=grp(body,'EMBEDDED APPS');window.chuUI.embed(g,H);g=grp(body,'DAY / NIGHT LIGHT SENSOR');window.chuUI.lux(g,H);g=grp(body,'PANEL PREVIEWS');window.chuUI.panels(g,H);g=grp(body,'WIDGETS');window.chuUI.widgets(g,H);g=grp(body,'START-UP');window.chuUI.startup(g,H);g=grp(body,'LOGS & DIAGNOSTICS');window.chuUI.logs(g,H);}'''
+SETTINGS_PATCH = r'''if(APP&&window.chuUI){var H={btn:btn,mk:mk,sel:sel,field:field,check:check,toast:toast,slider:slider,pick:pickApp};g=grp(body,'EMBEDDED APPS');window.chuUI.embed(g,H);g=grp(body,'PANEL PREVIEWS');window.chuUI.panels(g,H);g=grp(body,'WIDGETS');window.chuUI.widgets(g,H);g=grp(body,'START-UP');window.chuUI.startup(g,H);g=grp(body,'LOGS & DIAGNOSTICS');window.chuUI.logs(g,H);}'''
 
 KEYSTORE_B64 = '''MIIKZgIBAzCCChAGCSqGSIb3DQEHAaCCCgEEggn9MIIJ+TCCBcAGCSqGSIb3DQEHAaCCBbEEggWt\
 MIIFqTCCBaUGCyqGSIb3DQEMCgECoIIFQDCCBTwwZgYJKoZIhvcNAQUNMFkwOAYJKoZIhvcNAQUM\
@@ -2767,12 +2860,31 @@ def patch_html(src, old, new):
 
 with open("index.html", encoding="utf-8") as f:
     html = f.read()
-html = patch_html(html, "var VER='Alpha 3.1'", "var VER='Alpha 3.6'")
+html = patch_html(html, "var VER='Alpha 3.1'", "var VER='Alpha 3.7'")
 EXTRA_PATCHES = [
     (r"""if(SET.asrc==='light'&&APP&&LUX>=0)return LUX<SET.lux;""",
      r"""if(SET.asrc==='light'&&APP&&LUX>=0)return window.chuLux?window.chuLux(LUX,SET):LUX<SET.lux;"""),
-    (r"""var pk=pkgOf(it),pz=it.pos||'M';""",
-     r"""var pk=pkgOf(it),pz=it.pos||'M';var ez=window.chuEmbedZone?window.chuEmbedZone(pk):'';if(ez){if(ez==='navwin'){if(focus==='navwin'&&NAVP===pk){focus=null;}else{NAVP=pk;NAVN=it.n;focus='navwin';}apply();}else if(ez==='map'){focus=null;apply();}else{toggleFocus(ez);}return;}"""),
+    (r"""function act(it){""",
+     r"""function act(it){if(window.chuAct&&window.chuAct(it,pkgOf(it)))return;"""),
+    (r"""function toast(t){var e=$('toast');""",
+     r"""window.chuToast=toast;function toast(t){var e=$('toast');"""),
+    (r"""d.setProperty('--rad',SET.rad+'px');""",
+     r"""d.setProperty('--rad',Math.min(SET.rad,5)+'px');"""),
+    (r"""g.appendChild(slider('Corner roundness',0,32,'px',function(){return SET.rad;},function(v){SET.rad=v;},16));""",
+     r"""g.appendChild(slider('Corner roundness',0,5,'px',function(){return Math.min(SET.rad,5);},function(v){SET.rad=v;},5));"""),
+    (r"""var IDS=['i1','i2','i3','i4','media','map','apps','radar','navwin'],ALL=IDS.concat(['settings'])""",
+     r"""var IDS=['i1','i2','i3','i4','media','map','apps','radar'],ALL=IDS.concat(['navwin','settings'])"""),
+    (r""",['navwin','App window (real app)']""", r""""""),
+    (r"""g=grp(body,'MAP & NAVIGATION',['msrc','navpkg','navname']);mapGroup(g);""", r""""""),
+    (r"""if(it.a==='win')row.appendChild(sel([['M','Main area (map moves left)'],['R','Right side'],['L','Left side'],['F','Floating']],it.pos||'M',function(v){it.pos=v;saveS();}));""", r""""""),
+    (r"""'Open app in a window'""", r"""'Open app in its window'"""),
+    (r""",{id:'full',n:'Full',a:'full',v:'',ic:'full'}""", r""""""),
+    (r"""m3:false,""", r"""m3:false,m4:false,"""),
+    (r"""if(!SET.tbi.some(function(x){return x.a==='settings';}))SET.tbi.push(""",
+     r"""if(!SET.m4){SET.m4=true;SET.tbi=SET.tbi.filter(function(x){return x.a!=='full';});}SET.tbi.forEach(function(x){if(x.a==='open'&&/^[A-Za-z][\w]*(\.[A-Za-z][\w]*)+$/.test(x.v||''))x.a='win';});if(!SET.tbi.some(function(x){return x.a==='settings';}))SET.tbi.push("""),
+    (r"""if(SET.asrc==='light'&&APP)g.appendChild(slider('Night when darker than',1,200,' lux',function(){return SET.lux;},function(v){SET.lux=v;},20));""",
+     r"""if(window.chuUI&&window.chuUI.luxBasic){var H0={mk:mk,look:applyLook};if(SET.asrc==='light'&&APP)window.chuUI.luxBasic(g,H0);if(SET.asrc==='sun')window.chuUI.sunBasic(g,H0);}"""),
+    (r"""return n<a||n>=b;""", r"""var D=window.chuSunDelay?window.chuSunDelay():0;return n<a+D||n>=b+D;"""),
 ]
 for _o, _n in EXTRA_PATCHES:
     html = patch_html(html, _o, _n)
