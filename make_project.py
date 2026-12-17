@@ -43,8 +43,8 @@ android {
         applicationId 'com.customheadunit.app'
         minSdk 26
         targetSdk 34
-        versionCode 10
-        versionName '3.7-alpha'
+        versionCode 11
+        versionName '3.8-alpha'
     }
     signingConfigs {
         debug {
@@ -1981,6 +1981,7 @@ public final class Embed {
         volatile boolean creating;
         volatile String note = "";
         String lastRect = "";
+        long lastFront;
     }
 
     private final ServiceConnection conn = new ServiceConnection() {
@@ -2253,6 +2254,11 @@ public final class Embed {
         }
         if (z.displayId >= 0) {
             sendSurface(z, s);
+            bringFront(z);
+            return;
+        }
+        if (act.getPackageManager().getLaunchIntentForPackage(z.pkg) == null) {
+            z.note = z.pkg + " is not installed on this tablet";
             return;
         }
         if (z.creating) {
@@ -2291,41 +2297,93 @@ public final class Embed {
                     d.recycle();
                     r.recycle();
                 }
-                launch(z);
+                launch(z, true);
             }
         });
     }
 
-    private void launch(final Zone z) {
+    private String shell(IBinder b, String cmd) {
+        Parcel d = Parcel.obtain();
+        Parcel r = Parcel.obtain();
+        try {
+            d.writeInterfaceToken(VdService.DESC);
+            d.writeString(cmd);
+            b.transact(VdService.SHELL, d, r, 0);
+            r.readInt();
+            return r.readString();
+        } catch (Throwable t) {
+            return "error: " + t;
+        } finally {
+            d.recycle();
+            r.recycle();
+        }
+    }
+
+    private String startOn(IBinder b, int display, String comp) {
+        Parcel d = Parcel.obtain();
+        Parcel r = Parcel.obtain();
+        try {
+            d.writeInterfaceToken(VdService.DESC);
+            d.writeInt(display);
+            d.writeString(comp);
+            b.transact(VdService.LAUNCH, d, r, 0);
+            int st = r.readInt();
+            String out = r.readString();
+            return st == 0 ? String.valueOf(out) : "error: " + out;
+        } catch (Throwable t) {
+            return "error: " + t;
+        } finally {
+            d.recycle();
+            r.recycle();
+        }
+    }
+
+    private void launch(final Zone z, boolean first) {
         final IBinder b = svc;
         if (b == null || z.displayId < 0) {
             return;
         }
         Intent li = act.getPackageManager().getLaunchIntentForPackage(z.pkg);
         if (li == null || li.getComponent() == null) {
-            z.note = z.pkg + " is not installed";
+            z.note = z.pkg + " is not installed on this tablet";
             HLog.w("embed", z.note);
             return;
         }
         String comp = li.getComponent().flattenToShortString();
-        Parcel d = Parcel.obtain();
-        Parcel r = Parcel.obtain();
-        try {
-            d.writeInterfaceToken(VdService.DESC);
-            d.writeInt(z.displayId);
-            d.writeString(comp);
-            b.transact(VdService.LAUNCH, d, r, 0);
-            int st = r.readInt();
-            String out = r.readString();
-            HLog.w("embed", "launch " + comp + " on display " + z.displayId + ": " + out);
-            z.note = st == 0 ? "" : out;
-        } catch (Throwable t) {
-            z.note = "Launch failed: " + t;
-            HLog.w("embed", z.note);
-        } finally {
-            d.recycle();
-            r.recycle();
+        String out = startOn(b, z.displayId, comp);
+        HLog.w("embed", "launch " + comp + " on display " + z.displayId + ": " + out);
+        if (first && out.contains("not started")) {
+            HLog.w("embed", z.pkg + " was already running elsewhere: restarting it on its own screen");
+            shell(b, "am force-stop " + z.pkg);
+            try {
+                Thread.sleep(700);
+            } catch (Exception e) {
+            }
+            out = startOn(b, z.displayId, comp);
+            HLog.w("embed", "second launch: " + out);
         }
+        z.note = out.startsWith("error:") ? out : "";
+    }
+
+    // After the screen is shown again, bring the app back to the front of its own screen.
+    private void bringFront(final Zone z) {
+        long now = System.currentTimeMillis();
+        if (now - z.lastFront < 1500) {
+            return;
+        }
+        z.lastFront = now;
+        final IBinder b = svc;
+        Intent li = act.getPackageManager().getLaunchIntentForPackage(z.pkg);
+        if (b == null || li == null || li.getComponent() == null) {
+            return;
+        }
+        final String cmd = "am start --display " + z.displayId + " -f 0x10020000 -n " + li.getComponent().flattenToShortString();
+        exec.execute(new Runnable() {
+            @Override
+            public void run() {
+                shell(b, cmd);
+            }
+        });
     }
 
     private void sendSurface(final Zone z, final Surface s) {
@@ -2462,7 +2520,7 @@ public final class Embed {
                     d.recycle();
                     r.recycle();
                 }
-                launch(z);
+                launch(z, true);
             }
         });
     }
@@ -2645,6 +2703,7 @@ EXTRAS_JS = r'''(function(){
   }
   function embRefresh(){emb=parse(A.embedStatus(),emb);embClasses();}
   function say(t){if(window.chuToast){window.chuToast(t);}}
+  function selectAppTab(){var t=document.querySelector('#w-media .tab');if(t&&t.getAttribute('aria-selected')!=='true'){t.click();}}
   function embMsg(z){
     if(emb.state===0){return 'Shizuku is not running. Start it (wireless debugging) and this window connects by itself.';}
     if(emb.state===1){return 'Allow Shizuku access: Settings > Advanced > Embedded apps.';}
@@ -2671,11 +2730,11 @@ EXTRAS_JS = r'''(function(){
       if(!c.auto){return false;}
       if(emb.state!==2){say('Shizuku is not running, opening full screen');A.launch(pkg);return true;}
       A.embedAdd(c.zone,pkg);
-      setTimeout(function(){A.embedActivate(pkg);embRefresh();},250);
+      setTimeout(function(){var zz=A.embedActivate(pkg);if(zz==='media'){selectAppTab();}embRefresh();},250);
       return true;
     }
     if(e.active){A.embedDeactivate(e.zone);}
-    else{if(emb.state!==2){say('Shizuku is not running: start it first');}A.embedActivate(pkg);}
+    else{if(emb.state!==2){say('Shizuku is not running: start it first');}var z2=A.embedActivate(pkg);if(z2==='media'){selectAppTab();}}
     setTimeout(embRefresh,150);
     return true;
   };
@@ -2689,7 +2748,9 @@ EXTRAS_JS = r'''(function(){
       if(el&&!el.hidden&&!blocked){
         var b=el.getBoundingClientRect(),tb=el.querySelector('.tabs'),top=b.top;
         if(tb&&tb.offsetParent!==null){top=tb.getBoundingClientRect().bottom;}
-        if(b.width>100&&b.bottom-top>120){vis=true;r={left:b.left+3,top:top+3,right:b.right-3,bottom:b.bottom-3};}
+        var tabsAll=el.querySelectorAll('.tab'),selT=el.querySelector('.tab[aria-selected="true"]');
+        var appTab=!(zn==='media'&&tabsAll.length&&selT!==tabsAll[0]);
+        if(appTab&&b.width>100&&b.bottom-top>120){vis=true;r={left:b.left+3,top:top+3,right:b.right-3,bottom:b.bottom-3};}
       }
       try{A.embedRect(zn,Math.round(r.left),Math.round(r.top),Math.round(r.right),Math.round(r.bottom),vis);}catch(e){}
     });
@@ -2782,7 +2843,7 @@ EXTRAS_JS = r'''(function(){
 
   // ===== panels, sliders =====
   var st0=document.createElement('style');
-  st0.textContent='body.chu-blank #w-map .fill{visibility:hidden}body.chu-blank #w-media .embed{visibility:hidden}body.chu-emb-media #w-media .tabs,body.chu-emb-media #w-media .body{display:none}input[type=range]{touch-action:pan-y}.sl{touch-action:pan-y}';
+  st0.textContent='body.chu-blank #w-map .fill{visibility:hidden}body.chu-blank #w-media .embed{visibility:hidden}input[type=range]{touch-action:pan-y}.sl{touch-action:pan-y}';
   document.head.appendChild(st0);
   function prevOn(){try{return localStorage.getItem('chu.preview')==='1';}catch(e){return false;}}
   function prevApply(){document.body.classList.toggle('chu-blank',!prevOn());}
@@ -2860,7 +2921,7 @@ def patch_html(src, old, new):
 
 with open("index.html", encoding="utf-8") as f:
     html = f.read()
-html = patch_html(html, "var VER='Alpha 3.1'", "var VER='Alpha 3.7'")
+html = patch_html(html, "var VER='Alpha 3.1'", "var VER='Alpha 3.8'")
 EXTRA_PATCHES = [
     (r"""if(SET.asrc==='light'&&APP&&LUX>=0)return LUX<SET.lux;""",
      r"""if(SET.asrc==='light'&&APP&&LUX>=0)return window.chuLux?window.chuLux(LUX,SET):LUX<SET.lux;"""),
@@ -2879,12 +2940,14 @@ EXTRA_PATCHES = [
     (r"""if(it.a==='win')row.appendChild(sel([['M','Main area (map moves left)'],['R','Right side'],['L','Left side'],['F','Floating']],it.pos||'M',function(v){it.pos=v;saveS();}));""", r""""""),
     (r"""'Open app in a window'""", r"""'Open app in its window'"""),
     (r""",{id:'full',n:'Full',a:'full',v:'',ic:'full'}""", r""""""),
-    (r"""m3:false,""", r"""m3:false,m4:false,"""),
+    (r"""m3:false,""", r"""m3:false,m4:false,m5:false,"""),
     (r"""if(!SET.tbi.some(function(x){return x.a==='settings';}))SET.tbi.push(""",
-     r"""if(!SET.m4){SET.m4=true;SET.tbi=SET.tbi.filter(function(x){return x.a!=='full';});}SET.tbi.forEach(function(x){if(x.a==='open'&&/^[A-Za-z][\w]*(\.[A-Za-z][\w]*)+$/.test(x.v||''))x.a='win';});if(!SET.tbi.some(function(x){return x.a==='settings';}))SET.tbi.push("""),
+     r"""if(!SET.m5){SET.m5=true;if(SET.th>=28)SET.th=20;}if(!SET.m4){SET.m4=true;SET.tbi=SET.tbi.filter(function(x){return x.a!=='full';});}SET.tbi.forEach(function(x){if(x.a==='open'&&/^[A-Za-z][\w]*(\.[A-Za-z][\w]*)+$/.test(x.v||''))x.a='win';});if(!SET.tbi.some(function(x){return x.a==='settings';}))SET.tbi.push("""),
     (r"""if(SET.asrc==='light'&&APP)g.appendChild(slider('Night when darker than',1,200,' lux',function(){return SET.lux;},function(v){SET.lux=v;},20));""",
      r"""if(window.chuUI&&window.chuUI.luxBasic){var H0={mk:mk,look:applyLook};if(SET.asrc==='light'&&APP)window.chuUI.luxBasic(g,H0);if(SET.asrc==='sun')window.chuUI.sunBasic(g,H0);}"""),
     (r"""return n<a||n>=b;""", r"""var D=window.chuSunDelay?window.chuSunDelay():0;return n<a+D||n>=b+D;"""),
+    (r"""lw:32,th:28,""", r"""lw:32,th:20,"""),
+    (r"""function(v){SET.th=v;},28));""", r"""function(v){SET.th=v;},20));"""),
 ]
 for _o, _n in EXTRA_PATCHES:
     html = patch_html(html, _o, _n)
