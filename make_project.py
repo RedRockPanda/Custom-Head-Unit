@@ -43,8 +43,8 @@ android {
         applicationId 'com.customheadunit.app'
         minSdk 26
         targetSdk 34
-        versionCode 12
-        versionName '3.9-alpha'
+        versionCode 13
+        versionName '4.0-alpha'
     }
     signingConfigs {
         debug {
@@ -142,6 +142,10 @@ FILES['app/src/main/AndroidManifest.xml'] = r'''<?xml version="1.0" encoding="ut
             </intent-filter>
         </service>
 
+        <receiver
+            android:name=".ReminderReceiver"
+            android:exported="false" />
+
         <provider
             android:name="rikka.shizuku.ShizukuProvider"
             android:authorities="${applicationId}.shizuku"
@@ -170,7 +174,11 @@ import android.appwidget.AppWidgetHost;
 import android.appwidget.AppWidgetHostView;
 import android.appwidget.AppWidgetManager;
 import android.appwidget.AppWidgetProviderInfo;
+import android.app.AlarmManager;
+import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
 import android.content.ClipData;
+import android.content.IntentFilter;
 import android.content.ClipboardManager;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
@@ -244,6 +252,7 @@ public class MainActivity extends Activity {
     private final Map<String, AppWidgetHostView> wviews = new HashMap<String, AppWidgetHostView>();
     private final Map<String, String> lastRect = new HashMap<String, String>();
     private Embed embed;
+    private BroadcastReceiver powerRx;
     private volatile String pendingZone = null;
     private volatile int pendingId = -1;
     private static final int REQ_BIND = 13;
@@ -355,6 +364,39 @@ public class MainActivity extends Activity {
         wv.loadUrl("file:///android_asset/index.html");
         restoreWidgets();
         embed.restoreAll();
+        powerRx = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context c, Intent i) {
+                HLog.w("power", "charger unplugged");
+                wv.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        wv.evaluateJavascript("window.chuParked&&window.chuParked()", null);
+                    }
+                });
+            }
+        };
+        try {
+            IntentFilter pf = new IntentFilter(Intent.ACTION_POWER_DISCONNECTED);
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(powerRx, pf, Context.RECEIVER_EXPORTED);
+            } else {
+                registerReceiver(powerRx, pf);
+            }
+        } catch (Exception e) {
+            HLog.w("power", "receiver failed: " + e);
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        try {
+            if (powerRx != null) {
+                unregisterReceiver(powerRx);
+            }
+        } catch (Exception e) {
+        }
+        super.onDestroy();
     }
 
     @Override
@@ -919,6 +961,63 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void embedRestart(String pkg) {
             embed.restart(pkg);
+        }
+
+        @JavascriptInterface
+        public boolean extraDim(int level) {
+            return embed != null && embed.extraDim(level);
+        }
+
+        @JavascriptInterface
+        public String appZone(String pkg) {
+            return Embed.zoneFor(MainActivity.this, pkg);
+        }
+
+        @JavascriptInterface
+        public String appCategory(String pkg) {
+            return Embed.categoryOf(MainActivity.this, pkg);
+        }
+
+        @JavascriptInterface
+        public void shareText(final String t) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        Intent s = new Intent(Intent.ACTION_SEND);
+                        s.setType("text/plain");
+                        s.putExtra(Intent.EXTRA_TEXT, t);
+                        startActivity(Intent.createChooser(s, "Share"));
+                    } catch (Exception e) {
+                        HLog.w("share", "failed: " + e);
+                    }
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void scheduleReminder(int minutes, String title) {
+            try {
+                AlarmManager am = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
+                Intent i = new Intent(MainActivity.this, ReminderReceiver.class);
+                i.putExtra("title", title);
+                PendingIntent pi = PendingIntent.getBroadcast(MainActivity.this, 7001, i, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + minutes * 60000L, pi);
+                HLog.w("reminder", "set for " + minutes + " min: " + title);
+            } catch (Exception e) {
+                HLog.w("reminder", "failed: " + e);
+            }
+        }
+
+        @JavascriptInterface
+        public void cancelReminder() {
+            try {
+                AlarmManager am = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
+                Intent i = new Intent(MainActivity.this, ReminderReceiver.class);
+                am.cancel(PendingIntent.getBroadcast(MainActivity.this, 7001, i, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE));
+                HLog.w("reminder", "cancelled");
+            } catch (Exception e) {
+            }
         }
 
         @JavascriptInterface
@@ -2522,6 +2621,72 @@ public final class Embed {
         return true;
     }
 
+    // Android's built-in Extra dim, for going darker than the normal minimum backlight.
+    public boolean extraDim(int level) {
+        final IBinder b = svc;
+        if (b == null) {
+            return false;
+        }
+        final String cmd = level > 0
+                ? "settings put secure reduce_bright_colors_level " + level + "; settings put secure reduce_bright_colors_activated 1"
+                : "settings put secure reduce_bright_colors_activated 0";
+        exec.execute(new Runnable() {
+            @Override
+            public void run() {
+                shell(b, cmd);
+            }
+        });
+        return true;
+    }
+
+    static String categoryOf(Context c, String pkg) {
+        try {
+            int cat = c.getPackageManager().getApplicationInfo(pkg, 0).category;
+            if (cat == android.content.pm.ApplicationInfo.CATEGORY_GAME) {
+                return "game";
+            }
+            if (cat == android.content.pm.ApplicationInfo.CATEGORY_VIDEO) {
+                return "video";
+            }
+            if (cat == android.content.pm.ApplicationInfo.CATEGORY_AUDIO) {
+                return "audio";
+            }
+            if (cat == android.content.pm.ApplicationInfo.CATEGORY_MAPS) {
+                return "maps";
+            }
+            if (cat == android.content.pm.ApplicationInfo.CATEGORY_SOCIAL) {
+                return "social";
+            }
+        } catch (Throwable t) {
+        }
+        return "";
+    }
+
+    // Which dashboard window an app belongs in by default: small everyday apps go to Media, everything else to Map.
+    static String zoneFor(Context c, String pkg) {
+        String p = pkg.toLowerCase();
+        String[] nav = {"waze", "maps", "navigation", "osmand", "sygic", "tomtom", "garmin", "organicmaps", "mapswithme", "here.app", "cardo", "navi"};
+        for (String k : nav) {
+            if (p.contains(k)) {
+                return "map";
+            }
+        }
+        String cat = categoryOf(c, pkg);
+        if (cat.equals("maps") || cat.equals("game") || cat.equals("video")) {
+            return "map";
+        }
+        String[] small = {"dialer", "contacts", "messag", "sms", "calculator", "clock", "anthropic", "spotify", "music", "radio", "podcast", "audible", "deezer", "soundcloud", "tunein", "pandora", "telecom", "phone", "whatsapp"};
+        for (String k : small) {
+            if (p.contains(k)) {
+                return "media";
+            }
+        }
+        if (cat.equals("audio") || cat.equals("social")) {
+            return "media";
+        }
+        return "map";
+    }
+
     public void restart(final String pkg) {
         final Zone z = zones.get(pkg);
         final IBinder b = svc;
@@ -2580,6 +2745,34 @@ public final class Embed {
             touch(z, ev);
             return true;
         }
+    }
+}
+'''
+
+FILES['app/src/main/java/com/customheadunit/app/ReminderReceiver.java'] = r'''package com.customheadunit.app;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+
+// Shows the parking meter reminder.
+public class ReminderReceiver extends BroadcastReceiver {
+    @Override
+    public void onReceive(Context c, Intent i) {
+        String title = (i == null) ? null : i.getStringExtra("title");
+        if (title == null) {
+            title = "Reminder";
+        }
+        HLog.init(c);
+        HLog.w("reminder", "fired: " + title);
+        NotificationManager nm = (NotificationManager) c.getSystemService(Context.NOTIFICATION_SERVICE);
+        nm.createNotificationChannel(new NotificationChannel("reminders", "Reminders", NotificationManager.IMPORTANCE_HIGH));
+        Notification.Builder b = new Notification.Builder(c, "reminders");
+        b.setContentTitle("Custom Head Unit").setContentText(title).setSmallIcon(R.drawable.ic_launcher).setAutoCancel(true);
+        nm.notify(7002, b.build());
     }
 }
 '''
@@ -2768,10 +2961,21 @@ EXTRAS_JS = r'''(function(){
     if(prev){A.embedActivate(prev);setActiveLocal(e.zone,prev);}
     else{A.embedDeactivate(e.zone);setActiveLocal(e.zone,'');}
   }
+  function safeCfg(){var c={on:true,spd:10};try{var s=JSON.parse(localStorage.getItem('chu.safe'));if(s){if(typeof s.on==='boolean'){c.on=s.on;}if(typeof s.spd==='number'){c.spd=s.spd;}}}catch(e){}return c;}
+  function safeSet(o){var c=safeCfg();for(var k in o){c[k]=o[k];}try{localStorage.setItem('chu.safe',JSON.stringify(c));}catch(e){}}
+  function lockedOut(pkg){
+    var c=safeCfg();if(!c.on){return false;}
+    var sp=(window.chuCtx&&window.chuCtx.speed)?window.chuCtx.speed():null;
+    if(sp==null||sp*3.6<=c.spd){return false;}
+    var cat='';try{cat=A.appCategory(pkg);}catch(e){}
+    return cat==='game'||cat==='video';
+  }
+  function defZone(pkg){var z='map';try{z=A.appZone(pkg)||'map';}catch(e){}return z==='media'?'media':'map';}
   function openApp(pkg){
+    if(lockedOut(pkg)){say('Games and video are only available when parked');return;}
     if(embFind(pkg)){showApp(pkg);return;}
     if(emb.state!==2){say('Shizuku is not running, opening full screen');A.launch(pkg);return;}
-    var zone=embCfg().zone;
+    var zone=defZone(pkg);
     emb.zones.push({zone:zone,pkg:pkg,display:-1,note:'',active:false});
     A.embedAdd(zone,pkg);
     setTimeout(function(){showApp(pkg);embRefresh();},250);
@@ -2783,7 +2987,6 @@ EXTRAS_JS = r'''(function(){
     setTimeout(embRefresh,200);
   }
   window.chuAct=function(it,pk){
-    if(it.a==='claude'){var cc=claudeCfg();if(cc.mode==='listen'){A.assistNow(cc.method);return true;}}
     if(it.a!=='win'&&it.a!=='open'&&it.a!=='claude'){return false;}
     var list=appsOf(it);
     if(!list.length){say('Choose an app for this button: Settings > Apps & taskbar');return true;}
@@ -2814,9 +3017,9 @@ EXTRAS_JS = r'''(function(){
     function clearHold(){if(holdT){clearTimeout(holdT);holdT=null;}Array.prototype.forEach.call(strip.querySelectorAll('.chu-hold'),function(b){b.classList.remove('chu-hold');});}
     strip.addEventListener('pointerdown',function(e){
       var b=e.target.closest?e.target.closest('.ic'):null;if(!b){return;}
-      var it=itemById(b.getAttribute('data-id'));if(!it||appsOf(it).length<2){return;}
+      var it=itemById(b.getAttribute('data-id'));if(!it||(appsOf(it).length<2&&it.a!=='claude')){return;}
       b.classList.add('chu-hold');
-      holdT=setTimeout(function(){holdT=null;b.classList.remove('chu-hold');suppress=true;pickFromGroup(it);},2000);
+      holdT=setTimeout(function(){holdT=null;b.classList.remove('chu-hold');suppress=true;if(it.a==='claude'){A.assistNow('key');}else{pickFromGroup(it);}},2000);
     });
     ['pointerup','pointercancel','pointerleave'].forEach(function(ev){strip.addEventListener(ev,function(){clearHold();if(suppress){setTimeout(function(){suppress=false;},500);}});});
     strip.addEventListener('click',function(e){if(suppress){suppress=false;e.stopPropagation();e.preventDefault();}},true);
@@ -2840,7 +3043,7 @@ EXTRAS_JS = r'''(function(){
     });
   },350);
 
-  function zoneOfPkg(p){var e=embFind(p);return e?e.zone:embCfg().zone;}
+  function zoneOfPkg(p){var e=embFind(p);return e?e.zone:defZone(p);}
   function kindText(it){
     if(it.a==='focus'){return 'Opens the list of all apps';}
     if(it.a==='mode'){return 'Switches between day and night';}
@@ -2848,6 +3051,7 @@ EXTRAS_JS = r'''(function(){
     if(it.a==='full'){return 'Full screen on and off';}
     return 'Opens a link';
   }
+  var FINDS=[['OBD2 and car gauges','OBD2 bluetooth car scanner'],['Dash cam and reverse camera','USB camera dash cam viewer'],['Radio scanner and UHF','radio scanner police fire'],['Road trip and trivia games','road trip trivia games'],['Tyre pressure (TPMS)','bluetooth tyre pressure monitor'],['Retro game emulators','retro game emulator']];
   window.chuUI.apps=function(g,H){
     var ctx=window.chuCtx;if(!ctx){return;}
     var st=H.mk('div','hint',''),list=H.mk('div',null);
@@ -2855,7 +3059,7 @@ EXTRAS_JS = r'''(function(){
     embRefresh();st.textContent=stText();
     g.appendChild(st);
     g.appendChild(H.btn('Allow Shizuku access',function(){A.embedPermission();}));
-    g.appendChild(H.mk('div','hint','Each row is a button on the taskbar. Choose the window its app opens in. Give one button two or more apps (for example Waze and Google Maps): tap it for the one you used last, or hold it for 2 seconds to pick another. Tap an app that is showing to go back to the one before it.'));
+    g.appendChild(H.mk('div','hint','Each row is a button on the taskbar. Every app picks a window by type (maps, games and video in the Map window; phone, messages, music, Claude and similar in the Media window), and you can change it. Give one button two or more apps (for example Waze and Google Maps): tap it for the one you used last, or hold it for 2 seconds to pick another. Tap an app that is showing to go back to the one before it.'));
     function done(){ctx.save();ctx.strip();}
     function move(i,d){var t=ctx.get().tbi,j=i+d;if(j<0||j>=t.length){return;}var x=t[i];t[i]=t[j];t[j]=x;done();render();}
     function row(it,i){
@@ -2880,16 +3084,13 @@ EXTRAS_JS = r'''(function(){
         ed.appendChild(r);
       });
       if(it.a==='claude'){
-        var cc=claudeCfg();
-        ed.appendChild(H.field('When tapped',H.sel([['listen','Start listening (like holding the power button)'],['window','Open Claude in a window']],cc.mode,function(v){claudeSet({mode:v});})));
-        ed.appendChild(H.field('If it does not listen, try',H.sel([['key','Assistant key'],['show','Show assistant']],cc.method,function(v){claudeSet({method:v});})));
-        ed.appendChild(H.mk('div','hint','Listening needs Claude set as your default assistant in Android. The window option keeps one running Claude conversation in the window you chose above.'));
+        ed.appendChild(H.mk('div','hint','Tap: opens Claude in its window, keeping your conversation going. Hold for 2 seconds: starts listening, like holding the power button (needs Claude set as your default assistant in Android; it appears as a pop-up).'));
       }else{
         ed.appendChild(H.btn('+ Add app to this button',function(){
           H.pick(function(a){
             var cur=appsOf(it).slice();if(cur.indexOf(a.t)<0){cur.push(a.t);}
             it.apps=cur;it.v=cur[0];it.a='win';
-            if(!embFind(a.t)){A.embedAdd(embCfg().zone,a.t);setTimeout(embRefresh,300);}
+            if(!embFind(a.t)){A.embedAdd(defZone(a.t),a.t);setTimeout(embRefresh,300);}
             if(!it.n||it.n==='New'){it.n=a.n;}
             done();render();
           });
@@ -2900,54 +3101,150 @@ EXTRAS_JS = r'''(function(){
     function render(){list.textContent='';ctx.get().tbi.forEach(function(it,i){list.appendChild(row(it,i));});}
     g.appendChild(list);
     g.appendChild(H.btn('+ Add taskbar button',function(){ctx.get().tbi.push({id:'c'+Date.now(),n:'New',a:'win',v:'',apps:[],ic:'grid'});done();render();}));
-    g.appendChild(H.field('New apps open in',H.sel(ZONES2,embCfg().zone,function(v){embCfgSet({zone:v});})));
+    g.appendChild(H.mk('div','hint','Find more apps (opens the Play Store). Anything you install shows up in the app list above:'));
+    var fr=H.mk('div','erow');
+    FINDS.forEach(function(f){fr.appendChild(H.btn(f[0],function(){window.location.href='market://search?q='+encodeURIComponent(f[1])+'&c=apps';}));});
+    g.appendChild(fr);
     render();
   };
 
+  // ===== radio: search by name or genre, always saved with a working link =====
+  var RBASES=['https://de1.api.radio-browser.info','https://nl1.api.radio-browser.info','https://at1.api.radio-browser.info'];
+  function rbGet(path,i,ok,fail){
+    fetch(RBASES[i]+path).then(function(r){if(!r.ok){throw 0;}return r.json();}).then(ok)
+      .catch(function(){if(i+1<RBASES.length){rbGet(path,i+1,ok,fail);}else{fail();}});
+  }
+  function stationsOf(S){return S.st.split('\n').map(function(l){var p=l.split('|');return {n:(p[0]||'').trim(),u:p.slice(1).join('|').trim()};}).filter(function(x){return x.n;});}
+  function normN(t){return String(t).toLowerCase().replace(/[^a-z0-9]/g,'');}
+  // Turn name-only stations into real links, but only when the match is exact (never guess a different city).
+  function radioFix(){
+    var ctx=window.chuCtx;if(!ctx||!navigator.onLine){return;}
+    var S=ctx.get(),list=stationsOf(S),todo=list.filter(function(x){return !x.u;});
+    if(!todo.length){return;}
+    var done=[],miss=[],i=0;
+    function next(){
+      if(i>=todo.length){
+        if(done.length){
+          var S2=ctx.get(),cur=stationsOf(S2);
+          cur.forEach(function(c){if(!c.u&&done[c.n]){c.u=done[c.n];}});
+          S2.st=cur.map(function(x){return x.n+(x.u?' | '+x.u:'');}).join('\n');ctx.save();ctx.media();
+        }
+        try{localStorage.setItem('chu.radiomsg',miss.length?('Could not match exactly: '+miss.join(', ')+'. Search for them below.'):'');}catch(e){}
+        return;
+      }
+      var s=todo[i++],cc=S.rcc||'AU';
+      rbGet('/json/stations/search?name='+encodeURIComponent(s.n)+'&countrycode='+cc+'&hidebroken=true&order=clickcount&reverse=true&limit=15',0,function(l){
+        var hit=null;l.forEach(function(x){if(!hit&&x.url_resolved&&normN(x.name)===normN(s.n)){hit=x;}});
+        if(hit){done.push(0);done[s.n]=hit.url_resolved;}else{miss.push(s.n);}
+        next();
+      },function(){miss.push(s.n);next();});
+    }
+    next();
+  }
+  setTimeout(radioFix,4000);
   window.chuUI.radio=function(g,H){
     var ctx=window.chuCtx;if(!ctx){return;}
     var box=H.mk('div',null),res=H.mk('div',null),status=H.mk('div','hint','');
-    function stations(){return ctx.get().st.split('\n').map(function(l){var p=l.split('|');return {n:(p[0]||'').trim(),u:p.slice(1).join('|').trim()};}).filter(function(x){return x.n;});}
+    var note=''; try{note=localStorage.getItem('chu.radiomsg')||'';}catch(e){}
     function write(a){ctx.get().st=a.map(function(x){return x.n+(x.u?' | '+x.u:'');}).join('\n');ctx.save();ctx.media();render();}
     function render(){
-      box.textContent='';var a=stations();
-      if(!a.length){box.appendChild(H.mk('div','hint','No stations yet. Search for one below.'));}
+      box.textContent='';var a=stationsOf(ctx.get());
+      if(!a.length){box.appendChild(H.mk('div','hint','No stations yet.'));}
       a.forEach(function(s,i){
         var r=H.mk('div','erow');
-        r.appendChild(H.mk('span',null,s.n+(s.u?'':'  (looks up by name, may not work)')));
+        r.appendChild(H.mk('span',null,s.n));
         r.appendChild(H.btn('\u2191',function(){if(i>0){var t=a[i];a[i]=a[i-1];a[i-1]=t;write(a);}}));
         r.appendChild(H.btn('\u2193',function(){if(i<a.length-1){var t=a[i];a[i]=a[i+1];a[i+1]=t;write(a);}}));
         r.appendChild(H.btn('\u00d7',function(){a.splice(i,1);write(a);}));
         box.appendChild(r);
       });
     }
-    var bases=['https://de1.api.radio-browser.info','https://nl1.api.radio-browser.info','https://at1.api.radio-browser.info'];
-    function rb(name,i,ok,fail){
-      var cc=ctx.get().rcc;
-      fetch(bases[i]+'/json/stations/search?name='+encodeURIComponent(name)+(cc?'&countrycode='+cc:'')+'&hidebroken=true&order=clickcount&reverse=true&limit=20')
-        .then(function(r){if(!r.ok){throw 0;}return r.json();}).then(ok)
-        .catch(function(){if(i+1<bases.length){rb(name,i+1,ok,fail);}else{fail();}});
-    }
-    var q=document.createElement('input');q.className='in';q.type='search';q.placeholder='Station name, e.g. Triple M';
+    var q=document.createElement('input');q.className='in';q.type='search';q.placeholder='Station name or genre, e.g. Triple M, rock, news';
     function search(){
       var name=q.value.trim();if(!name){return;}
       status.textContent='Searching\u2026';res.textContent='';
-      rb(name,0,function(list){
-        list=list.filter(function(x){return x.url_resolved;});
-        status.textContent=list.length?'Tap a station to add it:':'Nothing found. Try a shorter name, or another country below.';
+      var cc=ctx.get().rcc||'AU',tail='&countrycode='+cc+'&hidebroken=true&order=clickcount&reverse=true&limit=20',got=[],pending=2,failed=0;
+      function fin(){
+        if(--pending>0){return;}
+        var seen={},list=got.filter(function(x){if(!x.url_resolved||seen[x.url_resolved]){return false;}seen[x.url_resolved]=1;return true;}).slice(0,25);
+        if(!list.length){status.textContent=failed===2?'Search failed. Check the internet connection.':'Nothing found. Try a shorter name, a genre, or another country below.';return;}
+        status.textContent='Tap a station to add it:';
         list.forEach(function(x){
           var b=H.mk('button','prow',x.name.trim()+'  \u00b7  '+(x.bitrate?x.bitrate+'k ':'')+(x.codec||'')+(x.state?'  \u00b7  '+x.state:''));b.type='button';
-          b.addEventListener('click',function(){var a=stations();a.push({n:x.name.trim(),u:x.url_resolved});write(a);H.toast('Added '+x.name.trim());});
+          b.addEventListener('click',function(){var a=stationsOf(ctx.get());a.push({n:x.name.trim(),u:x.url_resolved});write(a);H.toast('Added '+x.name.trim());});
           res.appendChild(b);
         });
-      },function(){status.textContent='Search failed. Check the internet connection.';});
+      }
+      rbGet('/json/stations/search?name='+encodeURIComponent(name)+tail,0,function(l){got=got.concat(l);fin();},function(){failed++;fin();});
+      rbGet('/json/stations/search?tag='+encodeURIComponent(name)+tail,0,function(l){got=got.concat(l);fin();},function(){failed++;fin();});
     }
     q.addEventListener('keydown',function(e){if(e.key==='Enter'){search();}});
-    g.appendChild(H.mk('div','hint','These are the buttons on the Radio tab. Search for a station, tap the right one, and it is added with its working link. Use the arrows to reorder and \u00d7 to remove.'));
+    g.appendChild(H.mk('div','hint','Type a station name or a genre (for example rock, news or country) to see a list, then tap a station to add it. These are the buttons on the Radio tab. Use the arrows to reorder and \u00d7 to remove.'));
+    if(note){g.appendChild(H.mk('div','hint',note));}
     g.appendChild(box);
     g.appendChild(q);g.appendChild(H.btn('Search',search));g.appendChild(status);g.appendChild(res);
     g.appendChild(H.field('Search in',H.sel([['AU','Australia'],['NZ','New Zealand'],['US','United States'],['GB','United Kingdom'],['CA','Canada']],ctx.get().rcc||'AU',function(v){ctx.get().rcc=v;ctx.save();})));
     render();
+  };
+
+  // ===== parking spot, meter reminder, safety =====
+  function parkGet(){try{return JSON.parse(localStorage.getItem('chu.parked'));}catch(e){return null;}}
+  function parkSave(){
+    var c=window.chuCtx,p=(c&&c.place)?c.place():null;if(!p||typeof p.lat!=='number'){return null;}
+    var o={lat:p.lat,lon:p.lon,name:p.name||'',t:Date.now()};
+    try{localStorage.setItem('chu.parked',JSON.stringify(o));}catch(e){}
+    return o;
+  }
+  function mapLink(o){return 'https://www.google.com/maps/search/?api=1&query='+o.lat.toFixed(6)+','+o.lon.toFixed(6);}
+  function meterCfg(){var c={m:60,w:10};try{var s=JSON.parse(localStorage.getItem('chu.meter'));if(s){if(typeof s.m==='number'){c.m=s.m;}if(typeof s.w==='number'){c.w=s.w;}}}catch(e){}return c;}
+  function meterSet(o){var c=meterCfg();for(var k in o){c[k]=o[k];}try{localStorage.setItem('chu.meter',JSON.stringify(c));}catch(e){}}
+  function startMeter(mins){
+    var w=meterCfg().w,m=Math.max(1,mins-w);
+    try{A.scheduleReminder(m,'Parking meter: about '+w+' minutes left');}catch(e){}
+    say('Meter reminder set for '+m+' minutes from now');
+  }
+  function parkDialog(){
+    var p=document.getElementById('pick');if(!p){return;}
+    p.textContent='';var c=document.createElement('div');c.className='pickc';
+    var t=document.createElement('b');t.textContent='Engine off. Remember where you parked?';c.appendChild(t);
+    function btn(label,fn){var b=document.createElement('button');b.type='button';b.className='prow';b.textContent=label;b.addEventListener('click',function(){p.hidden=true;fn();});c.appendChild(b);}
+    btn('Save my parking spot',function(){say(parkSave()?'Parking spot saved':'No GPS fix yet');});
+    [[30,'30 minutes'],[60,'1 hour'],[120,'2 hours']].forEach(function(x){btn('Save spot and set a meter reminder: '+x[1],function(){say(parkSave()?'Parking spot saved':'No GPS fix yet');startMeter(x[0]);});});
+    var n=document.createElement('button');n.type='button';n.className='b';n.textContent='Not now';n.addEventListener('click',function(){p.hidden=true;});c.appendChild(n);
+    p.appendChild(c);p.hidden=false;
+  }
+  window.chuLastMove=0;
+  setInterval(function(){var sp=(window.chuCtx&&window.chuCtx.speed)?window.chuCtx.speed():null;if(sp!=null&&sp>2){window.chuLastMove=Date.now();}},2000);
+  // The tablet loses car power when the engine stops. Only ask if the car was moving a few minutes ago.
+  window.chuParked=function(){if(Date.now()-window.chuLastMove<5*60000){parkDialog();}};
+  window.chuUI.parking=function(g,H){
+    var info=H.mk('div','hint','');
+    function ago(t){var m=Math.round((Date.now()-t)/60000);return m<1?'just now':(m<60?m+' min ago':(Math.round(m/6)/10)+' h ago');}
+    function show(){var o=parkGet();info.textContent=o?('Saved '+ago(o.t)+(o.name?' near '+o.name:'')+'.'):'No parking spot saved yet. CHU asks when the car power cuts, or save one here.';}
+    show();g.appendChild(info);
+    var r=H.mk('div','erow');
+    r.appendChild(H.btn('Save my parking spot now',function(){var o=parkSave();show();H.toast(o?'Parking spot saved':'No GPS fix yet');}));
+    r.appendChild(H.btn('Share location',function(){var o=parkGet();if(o){A.shareText('I parked here: '+mapLink(o));}else{H.toast('Save a spot first');}}));
+    r.appendChild(H.btn('Clear',function(){try{localStorage.removeItem('chu.parked');}catch(e){}show();}));
+    g.appendChild(r);
+    g.appendChild(delayRow(H,'Meter time',' min',480,function(){return meterCfg().m;},function(v){meterSet({m:v});}));
+    g.appendChild(delayRow(H,'Warn me before',' min',60,function(){return meterCfg().w;},function(v){meterSet({w:v});}));
+    var r2=H.mk('div','erow');
+    r2.appendChild(H.btn('Start meter reminder',function(){startMeter(meterCfg().m);}));
+    r2.appendChild(H.btn('Cancel reminder',function(){try{A.cancelReminder();}catch(e){}H.toast('Reminder cancelled');}));
+    r2.appendChild(H.btn('Show the engine-off prompt',function(){parkDialog();}));
+    g.appendChild(r2);
+    g.appendChild(H.check('Only allow games and video when parked',function(){return safeCfg().on;},function(v){safeSet({on:v});}));
+    g.appendChild(delayRow(H,'Counts as moving above',' km/h',40,function(){return safeCfg().spd;},function(v){safeSet({spd:v});}));
+  };
+
+  // ===== night dimming below the normal minimum (Android Extra dim) =====
+  var dimLvl=-1,dimT=null;
+  window.chuDim=function(pct){
+    var lvl=pct<20?Math.round((20-pct)/19*100):0;
+    if(lvl===dimLvl){return;}
+    dimLvl=lvl;clearTimeout(dimT);
+    dimT=setTimeout(function(){var ok=false;try{ok=A.extraDim(lvl);}catch(e){}if(!ok){dimLvl=-1;}},500);
   };
 
   // ===== day and night =====
@@ -3024,7 +3321,7 @@ EXTRAS_JS = r'''(function(){
 })();
 '''
 
-SETTINGS_PATCH = r'''if(APP&&window.chuUI){var H={btn:btn,mk:mk,sel:sel,field:field,check:check,toast:toast,slider:slider,pick:pickApp};g=grp(body,'PANEL PREVIEWS');window.chuUI.panels(g,H);g=grp(body,'WIDGETS');window.chuUI.widgets(g,H);g=grp(body,'MEDIA BUTTONS',['mb']);mediaEditor(g);g=grp(body,'INFO PAGES',['sp']);pageEditor(g);g=grp(body,'EXTRAS');g.appendChild(check('Follow GPS for place name, weather and map',function(){return SET.follow;},function(v){SET.follow=v;}));g.appendChild(check('Keep the screen on while the dashboard is open',function(){return SET.awake;},function(v){SET.awake=v;if(v)keepAwake();else if(wl){try{wl.release();}catch(e){}}}));g.appendChild(check('Lock Settings while the car is moving',function(){return SET.lockon;},function(v){SET.lockon=v;}));g.appendChild(slider('Lock above',5,60,'km/h',function(){return SET.lockspd;},function(v){SET.lockspd=v;},10));g.appendChild(btn('Reset trip distance',function(){S.trip=0;renderInfo();toast('Trip reset');}));g=grp(body,'LOGS & DIAGNOSTICS');window.chuUI.logs(g,H);}'''
+SETTINGS_PATCH = ''
 
 KEYSTORE_B64 = '''MIIKZgIBAzCCChAGCSqGSIb3DQEHAaCCCgEEggn9MIIJ+TCCBcAGCSqGSIb3DQEHAaCCBbEEggWt\
 MIIFqTCCBaUGCyqGSIb3DQEMCgECoIIFQDCCBTwwZgYJKoZIhvcNAQUNMFkwOAYJKoZIhvcNAQUM\
@@ -3090,7 +3387,7 @@ def patch_html(src, old, new):
 
 with open("index.html", encoding="utf-8") as f:
     html = f.read()
-html = patch_html(html, "var VER='Alpha 3.1'", "var VER='Alpha 3.9'")
+html = patch_html(html, "var VER='Alpha 3.1'", "var VER='Alpha 4.0'")
 BASIC_NEW = r"""g=grp(body,'LAYOUT',['layout']);secSelects(g);
       if(window.chuUI&&window.chuUI.apps){
         var HB={btn:btn,mk:mk,sel:sel,field:field,check:check,toast:toast,slider:slider,pick:pickApp};
@@ -3102,6 +3399,31 @@ BASIC_NEW = r"""g=grp(body,'LAYOUT',['layout']);secSelects(g);
         g=grp(body,'MEDIA',['mb','st']);mediaEditor(g);
       }
       """
+
+NEW_REGION = r"""{D}
+      if(adv){
+{SIZES}{COLOURS}{FONTS}      }
+      g=grp(body,'LAYOUT',['layout']);secSelects(g);
+      if(window.chuUI&&window.chuUI.apps){
+        var HB={btn:btn,mk:mk,sel:sel,field:field,check:check,toast:toast,slider:slider,pick:pickApp};
+        g=grp(body,'APPS & TASKBAR');window.chuUI.apps(g,HB);
+        if(adv){g=grp(body,'WIDGETS');window.chuUI.widgets(g,HB);g=grp(body,'PANEL PREVIEWS');window.chuUI.panels(g,HB);}
+        g=grp(body,'RADIO STATIONS');window.chuUI.radio(g,HB);
+        g=grp(body,'PARKING & SAFETY');window.chuUI.parking(g,HB);
+        g=grp(body,'START-UP');window.chuUI.startup(g,HB);
+        if(adv){
+          g=grp(body,'EXTRAS');
+          g.appendChild(check('Follow GPS for place name, weather and map',function(){return SET.follow;},function(v){SET.follow=v;}));
+          g.appendChild(check('Keep the screen on while the dashboard is open',function(){return SET.awake;},function(v){SET.awake=v;if(v)keepAwake();else if(wl){try{wl.release();}catch(e){}}}));
+          g.appendChild(check('Lock Settings while the car is moving',function(){return SET.lockon;},function(v){SET.lockon=v;}));
+          g.appendChild(slider('Lock above',5,60,'km/h',function(){return SET.lockspd;},function(v){SET.lockspd=v;},10));
+          g.appendChild(btn('Reset trip distance',function(){S.trip=0;renderInfo();toast('Trip reset');}));
+          g=grp(body,'INFO PAGES',['sp']);pageEditor(g);
+{BACKUP}          g=grp(body,'LOGS & DIAGNOSTICS');window.chuUI.logs(g,HB);
+        }
+      }
+      g=grp(body,'RESET');g.appendChild(btn('Reset all settings to default',resetAll));
+    """
 
 EXTRA_PATCHES = [
     (r"""if(SET.asrc==='light'&&APP&&LUX>=0)return LUX<SET.lux;""",
@@ -3121,15 +3443,24 @@ EXTRA_PATCHES = [
     (r"""if(it.a==='win')row.appendChild(sel([['M','Main area (map moves left)'],['R','Right side'],['L','Left side'],['F','Floating']],it.pos||'M',function(v){it.pos=v;saveS();}));""", r""""""),
     (r"""'Open app in a window'""", r"""'Open app in its window'"""),
     (r""",{id:'full',n:'Full',a:'full',v:'',ic:'full'}""", r""""""),
-    (r"""m3:false,""", r"""m3:false,m4:false,m5:false,"""),
+    (r"""m3:false,""", r"""m3:false,m4:false,m5:false,m6:false,"""),
     (r"""if(!SET.tbi.some(function(x){return x.a==='settings';}))SET.tbi.push(""",
-     r"""if(!SET.m5){SET.m5=true;if(SET.th>=28)SET.th=20;}if(!SET.m4){SET.m4=true;SET.tbi=SET.tbi.filter(function(x){return x.a!=='full';});}SET.tbi.forEach(function(x){if(x.a==='open'&&/^[A-Za-z][\w]*(\.[A-Za-z][\w]*)+$/.test(x.v||''))x.a='win';});if(!SET.tbi.some(function(x){return x.a==='settings';}))SET.tbi.push("""),
+     r"""if(!SET.m6){SET.m6=true;SET.mb=[{k:'spotify',n:'App',v:'',ic:'music'},{k:'radio',n:'Radio',v:'',ic:'radio'},{k:'now',n:'Now playing',v:'',ic:'music'}];}if(!SET.m5){SET.m5=true;if(SET.th>=28)SET.th=20;}if(!SET.m4){SET.m4=true;SET.tbi=SET.tbi.filter(function(x){return x.a!=='full';});}SET.tbi.forEach(function(x){if(x.a==='open'&&/^[A-Za-z][\w]*(\.[A-Za-z][\w]*)+$/.test(x.v||''))x.a='win';});if(!SET.tbi.some(function(x){return x.a==='settings';}))SET.tbi.push("""),
     (r"""if(SET.asrc==='light'&&APP)g.appendChild(slider('Night when darker than',1,200,' lux',function(){return SET.lux;},function(v){SET.lux=v;},20));""",
      r"""if(window.chuUI&&window.chuUI.luxBasic){var H0={mk:mk,look:applyLook};if(SET.asrc==='light'&&APP)window.chuUI.luxBasic(g,H0);if(SET.asrc==='sun')window.chuUI.sunBasic(g,H0);}"""),
     (r"""return n<a||n>=b;""", r"""var D=window.chuSunDelay?window.chuSunDelay():0;return n<a+D||n>=b+D;"""),
+    (r"""Paste a link for this button in Settings, then Media.""", r"""Tap an app on the taskbar to open it here."""),
+    (r"""[['Basic',false],['Advanced',true]].forEach(function(t){var b=mk('button','tab',t[0]);b.type='button';b.setAttribute('aria-selected',adv===t[1]);b.addEventListener('click',function(){adv=t[1];buildSettings();});seg.appendChild(b);});""",
+     r"""(function(){var b=mk('button','tab','Advanced: '+(adv?'On':'Off'));b.type='button';b.setAttribute('aria-selected',adv);b.addEventListener('click',function(){adv=!adv;buildSettings(true);});seg.appendChild(b);})();"""),
+    (r"""g.appendChild(slider('Night brightness',20,100,'%',function(){return SET.bnight;},function(v){SET.bnight=v;},60));""",
+     r"""g.appendChild(slider('Night brightness',1,100,'%',function(){return SET.bnight;},function(v){SET.bnight=v;},60));"""),
+    (r"""Brightness darkens the picture. Real backlight control and the light sensor need the Android app.""",
+     r"""Below 20% the screen also uses Extra dim (built into Android) to go darker than the normal minimum. Shizuku must be running."""),
+    (r"""Android.setBrightness(night?SET.bnight:SET.bday);""",
+     r"""var bp=night?SET.bnight:SET.bday;Android.setBrightness(bp<20?5:bp);if(window.chuDim){window.chuDim(bp);}"""),
     (r"""lw:32,th:28,""", r"""lw:32,th:20,"""),
     (r"""lay.forEach(function(id,n){g.appendChild(slider('Border, section '+(n+1),0,10,'px',function(){return SET.bw[n];},function(v){SET.bw[n]=v;},1));});""", r""""""),
-    (r"""function saveS(){try{localStorage.setItem('dash.set2',JSON.stringify(SET));}catch(e){}}""", r"""function saveS(){try{localStorage.setItem('dash.set2',JSON.stringify(SET));}catch(e){}}window.chuCtx={get:function(){return SET;},save:saveS,strip:function(){renderStrip();},media:function(){buildMedia();},icons:ICN};"""),
+    (r"""function saveS(){try{localStorage.setItem('dash.set2',JSON.stringify(SET));}catch(e){}}""", r"""function saveS(){try{localStorage.setItem('dash.set2',JSON.stringify(SET));}catch(e){}}window.chuCtx={get:function(){return SET;},save:saveS,strip:function(){renderStrip();},media:function(){buildMedia();},icons:ICN,speed:function(){return S.speed;},place:function(){return pos;}};"""),
     (r"""function(v){SET.th=v;},28));""", r"""function(v){SET.th=v;},20));"""),
 ]
 for _o, _n in EXTRA_PATCHES:
@@ -3147,6 +3478,38 @@ def cut_html(src, a, b, new):
 
 html = cut_html(html, "g=grp(body,'LAYOUT',['layout']);secSelects(g);", "g=grp(body,'RESET');g.appendChild(btn('Reset all settings to default',resetAll));\n    }else{", BASIC_NEW)
 html = cut_html(html, "g=grp(body,'AUDIO');", "g=grp(body,'BACKUP & UPDATES');", "")
+
+
+def restructure_settings(src):
+    i0 = src.find("if(!adv){")
+    j0 = src.find("body.scrollTop=top;", i0) if i0 >= 0 else -1
+    if i0 < 0 or j0 < 0:
+        print("WARNING: could not find the settings screen to restructure")
+        return src
+
+    def part(a, b, end=None):
+        i = src.find(a, i0)
+        j = src.find(b, i + 1) if end is None else end
+        if i < 0 or j < 0 or j < i:
+            return None
+        return src[i:j]
+
+    lay = "g=grp(body,'LAYOUT',['layout']);secSelects(g);"
+    d = part("g=grp(body,'DISPLAY',", lay)
+    sizes = part("g=grp(body,'SIZES & BORDERS',", "g=grp(body,'COLOURS & ICONS',")
+    colours = part("g=grp(body,'COLOURS & ICONS',", "g=grp(body,'FONTS',")
+    fonts = part("g=grp(body,'FONTS',", "g=grp(body,'BACKUP & UPDATES');")
+    last_reset = src.rfind("g=grp(body,'RESET');", i0, j0)
+    backup = part("g=grp(body,'BACKUP & UPDATES');", "", end=last_reset)
+    if None in (d, sizes, colours, fonts, backup):
+        print("WARNING: could not split the settings groups, leaving them as they are")
+        return src
+    new = (NEW_REGION.replace("{D}", d).replace("{SIZES}", sizes).replace("{COLOURS}", colours)
+           .replace("{FONTS}", fonts).replace("{BACKUP}", backup))
+    return src[:i0] + new.rstrip() + "\n    " + src[j0:]
+
+
+html = restructure_settings(html)
 html = patch_html(html, "g=grp(body,'BACKUP & UPDATES');", SETTINGS_PATCH + "g=grp(body,'BACKUP & UPDATES');")
 html = patch_html(html, "</body>", '<script src="extras.js"></script>\n</body>')
 with open(os.path.join(assets, "index.html"), "w", encoding="utf-8") as f:
