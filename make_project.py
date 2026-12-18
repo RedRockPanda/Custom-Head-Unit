@@ -43,8 +43,8 @@ android {
         applicationId 'com.customheadunit.app'
         minSdk 26
         targetSdk 34
-        versionCode 13
-        versionName '4.0-alpha'
+        versionCode 14
+        versionName '4.1-alpha'
     }
     signingConfigs {
         debug {
@@ -368,6 +368,7 @@ public class MainActivity extends Activity {
             @Override
             public void onReceive(Context c, Intent i) {
                 HLog.w("power", "charger unplugged");
+                saveCutLocation();
                 wv.post(new Runnable() {
                     @Override
                     public void run() {
@@ -654,6 +655,32 @@ public class MainActivity extends Activity {
                 wv.evaluateJavascript("window.chuWidgetsChanged&&window.chuWidgetsChanged()", null);
             }
         });
+    }
+
+    // The moment car power stops, remember where the tablet is (works even if the page is asleep).
+    private void saveCutLocation() {
+        try {
+            android.location.LocationManager lm = (android.location.LocationManager) getSystemService(Context.LOCATION_SERVICE);
+            android.location.Location best = null;
+            for (String pv : new String[]{"gps", "fused", "network"}) {
+                try {
+                    android.location.Location l = lm.getLastKnownLocation(pv);
+                    if (l != null && (best == null || l.getTime() > best.getTime())) {
+                        best = l;
+                    }
+                } catch (Exception e) {
+                }
+            }
+            if (best != null) {
+                getSharedPreferences("chu_park", MODE_PRIVATE).edit()
+                        .putString("lat", String.valueOf(best.getLatitude()))
+                        .putString("lon", String.valueOf(best.getLongitude()))
+                        .putLong("t", System.currentTimeMillis()).apply();
+                HLog.w("power", "location kept at power cut");
+            }
+        } catch (Exception e) {
+            HLog.w("power", "location failed: " + e);
+        }
     }
 
     private static String nz(String s) {
@@ -961,6 +988,34 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void embedRestart(String pkg) {
             embed.restart(pkg);
+        }
+
+        @JavascriptInterface
+        public void embedVoice(String pkg) {
+            embed.voiceTap(pkg);
+        }
+
+        @JavascriptInterface
+        public void embedInspect(String pkg) {
+            embed.inspect(pkg);
+        }
+
+        @JavascriptInterface
+        public String powerCutLocation() {
+            try {
+                SharedPreferences p = MainActivity.this.getSharedPreferences("chu_park", MODE_PRIVATE);
+                long t = p.getLong("t", 0);
+                if (t == 0 || System.currentTimeMillis() - t > 15 * 60000L) {
+                    return "";
+                }
+                JSONObject o = new JSONObject();
+                o.put("lat", Double.parseDouble(p.getString("lat", "0")));
+                o.put("lon", Double.parseDouble(p.getString("lon", "0")));
+                o.put("t", t);
+                return o.toString();
+            } catch (Exception e) {
+                return "";
+            }
         }
 
         @JavascriptInterface
@@ -1709,6 +1764,7 @@ public class VdService extends Binder {
     public static final int RESIZE = 8;
     public static final int TEXT = 9;
     public static final int SHELL = 10;
+    public static final int FINDTAP = 11;
     private static final int DESTROY_A = 16777114;
     private static final int DESTROY_B = 16777115;
     private static final String SHELL_PKG = "com.android.shell";
@@ -1755,7 +1811,7 @@ public class VdService extends Binder {
             }).start();
             return true;
         }
-        if (code < CREATE || code > SHELL) {
+        if (code < CREATE || code > FINDTAP) {
             return super.onTransact(code, data, reply, flags);
         }
         try {
@@ -1884,6 +1940,17 @@ public class VdService extends Binder {
                     String out = run(cmd);
                     reply.writeInt(0);
                     reply.writeString(out);
+                    break;
+                }
+                case FINDTAP: {
+                    int id = data.readInt();
+                    String regex = data.readString();
+                    boolean inspect = data.readInt() != 0;
+                    String file = "/data/local/tmp/chu_ui.xml";
+                    String xml = runAll("uiautomator dump --display " + id + " " + file + " 2>&1; cat " + file, 400000);
+                    String res = inspect ? summarize(xml) : tapMatch(xml, regex, id);
+                    reply.writeInt(0);
+                    reply.writeString(res);
                     break;
                 }
                 default:
@@ -2022,6 +2089,74 @@ public class VdService extends Binder {
         }
         setDisplayM.invoke(e, displayId);
         injectM.invoke(inputMgr, e, 0);
+    }
+
+    private static String attr(String node, String name) {
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\s" + name + "=\"([^\"]*)\"").matcher(node);
+        return m.find() ? m.group(1) : "";
+    }
+
+    private String summarize(String xml) {
+        if (!xml.contains("<node")) {
+            return "no screen tree: " + xml.substring(0, Math.min(200, xml.length()));
+        }
+        StringBuilder sb = new StringBuilder();
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("<node [^>]*>").matcher(xml);
+        int n = 0;
+        while (m.find() && n < 80) {
+            String nd = m.group();
+            String d = attr(nd, "content-desc");
+            String t = attr(nd, "text");
+            if (d.length() == 0 && t.length() == 0) {
+                continue;
+            }
+            n++;
+            sb.append("desc=[").append(d).append("] text=[").append(t).append("] ").append(attr(nd, "bounds")).append(" clickable=").append(attr(nd, "clickable")).append("\n");
+        }
+        return sb.toString();
+    }
+
+    private String tapMatch(String xml, String regex, int display) throws Exception {
+        java.util.regex.Pattern want = java.util.regex.Pattern.compile(regex, java.util.regex.Pattern.CASE_INSENSITIVE);
+        java.util.regex.Pattern bounds = java.util.regex.Pattern.compile("\\[(\\d+),(\\d+)\\]\\[(\\d+),(\\d+)\\]");
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("<node [^>]*>").matcher(xml);
+        while (m.find()) {
+            String nd = m.group();
+            String label = (attr(nd, "content-desc") + " " + attr(nd, "text")).trim();
+            if (label.length() == 0 || !want.matcher(label).find()) {
+                continue;
+            }
+            java.util.regex.Matcher b = bounds.matcher(attr(nd, "bounds"));
+            if (!b.find()) {
+                continue;
+            }
+            float x = (Integer.parseInt(b.group(1)) + Integer.parseInt(b.group(3))) / 2f;
+            float y = (Integer.parseInt(b.group(2)) + Integer.parseInt(b.group(4))) / 2f;
+            long now = SystemClock.uptimeMillis();
+            MotionEvent down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, x, y, 0);
+            down.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            inject(down, display);
+            down.recycle();
+            Thread.sleep(70);
+            MotionEvent up = MotionEvent.obtain(now, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x, y, 0);
+            up.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            inject(up, display);
+            up.recycle();
+            return "tapped " + (int) x + "," + (int) y + " on [" + label + "]";
+        }
+        return "none matched";
+    }
+
+    private String runAll(String cmd, int max) throws Exception {
+        java.lang.Process p = new ProcessBuilder("sh", "-c", cmd).redirectErrorStream(true).start();
+        StringBuilder sb = new StringBuilder();
+        BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()));
+        String line;
+        while ((line = br.readLine()) != null && sb.length() < max) {
+            sb.append(line).append('\n');
+        }
+        p.waitFor(15, TimeUnit.SECONDS);
+        return sb.toString();
     }
 
     private String run(String cmd) throws Exception {
@@ -2687,6 +2822,63 @@ public final class Embed {
         return "map";
     }
 
+    private String findTap(IBinder b, int display, String regex, boolean inspect) {
+        Parcel d = Parcel.obtain();
+        Parcel r = Parcel.obtain();
+        try {
+            d.writeInterfaceToken(VdService.DESC);
+            d.writeInt(display);
+            d.writeString(regex);
+            d.writeInt(inspect ? 1 : 0);
+            b.transact(VdService.FINDTAP, d, r, 0);
+            int st = r.readInt();
+            String out = r.readString();
+            return st == 0 ? String.valueOf(out) : "error: " + out;
+        } catch (Throwable t) {
+            return "error: " + t;
+        } finally {
+            d.recycle();
+            r.recycle();
+        }
+    }
+
+    // Presses the voice button inside an embedded app. If none is found, falls back to the system assistant.
+    public void voiceTap(final String pkg) {
+        final Zone z = zones.get(pkg);
+        final IBinder b = svc;
+        if (z == null || b == null || z.displayId < 0) {
+            assist("key");
+            return;
+        }
+        exec.execute(new Runnable() {
+            @Override
+            public void run() {
+                String r = findTap(b, z.displayId, "voice|speak|microphone|dictat|talk", false);
+                HLog.w("embed", "voice button in " + pkg + ": " + r);
+                if (!r.startsWith("tapped")) {
+                    HLog.w("embed", "no voice button found, using the system assistant instead");
+                    shell(b, "input keyevent KEYCODE_ASSIST");
+                }
+            }
+        });
+    }
+
+    // Writes the labelled buttons of an embedded app's screen to the log, so we can see what it offers.
+    public void inspect(final String pkg) {
+        final Zone z = zones.get(pkg);
+        final IBinder b = svc;
+        if (z == null || b == null || z.displayId < 0) {
+            HLog.w("embed", "inspect: " + pkg + " is not showing in a window");
+            return;
+        }
+        exec.execute(new Runnable() {
+            @Override
+            public void run() {
+                HLog.w("embed", "screen of " + pkg + ":\n" + findTap(b, z.displayId, "", true));
+            }
+        });
+    }
+
     public void restart(final String pkg) {
         final Zone z = zones.get(pkg);
         final IBinder b = svc;
@@ -2895,6 +3087,7 @@ EXTRAS_JS = r'''(function(){
       r.appendChild(H.btn('Share log',function(){A.shareLog();}));
       r.appendChild(H.btn('Copy',function(){A.copyText(ta.value);H.toast('Copied');}));
       r.appendChild(H.btn('Clear',function(){A.clearLog();load();}));
+      r.appendChild(H.btn('Inspect Claude screen',function(){try{A.embedInspect('com.anthropic.claude');}catch(e){}H.toast('Done. Refresh the log in a few seconds.');}));
       g.appendChild(r);g.appendChild(ta);
       g.appendChild(H.mk('div','hint','Records app launches, permissions, widgets, page errors and crashes. Tap Share log and send it to Claude when something goes wrong.'));
       load();
@@ -2916,7 +3109,26 @@ EXTRAS_JS = r'''(function(){
   }
   function embRefresh(){emb=parse(A.embedStatus(),emb);embClasses();}
   function say(t){if(window.chuToast){window.chuToast(t);}}
-  function selectAppTab(){var t=document.querySelector('#w-media .tab');if(t&&t.getAttribute('aria-selected')!=='true'){t.click();}}
+  var suppressTab=false;
+  function selectAppTab(pkg){
+    var tabs=document.querySelectorAll('#w-media .tab'),want=null,first=null,sel=null,i;
+    for(i=0;i<tabs.length;i++){
+      var t=tabs[i];
+      if(t.getAttribute('data-k')==='app'){if(!first){first=t;}if(t.getAttribute('data-v')===pkg&&!want){want=t;}}
+      if(t.getAttribute('aria-selected')==='true'){sel=t;}
+    }
+    var pick=want||((sel&&sel.getAttribute('data-k')==='app')?null:first);
+    if(!pick&&!first&&tabs.length&&sel!==tabs[0]){pick=tabs[0];}
+    if(pick&&pick!==sel){suppressTab=true;pick.click();suppressTab=false;}
+  }
+  // The embedded app is only visible while an App button (or no button) is selected in the Media window.
+  function embAppTab(el,zn){
+    if(zn!=='media'){return true;}
+    var tabs=el.querySelectorAll('.tab'),sel=el.querySelector('.tab[aria-selected="true"]'),hasApp=false,i;
+    for(i=0;i<tabs.length;i++){if(tabs[i].getAttribute('data-k')==='app'){hasApp=true;}}
+    if(hasApp){return !sel||sel.getAttribute('data-k')==='app';}
+    return tabs.length===0||sel===tabs[0];
+  }
   function embMsg(z){
     if(emb.state===0){return 'Shizuku is not running. Start it (wireless debugging) and this window connects by itself.';}
     if(emb.state===1){return 'Allow Shizuku access: Settings > Advanced > Embedded apps.';}
@@ -2930,6 +3142,9 @@ EXTRAS_JS = r'''(function(){
       var m=el.querySelector('.chuEmbMsg');
       if(!m){m=document.createElement('div');m.className='chuEmbMsg';m.style.cssText='position:absolute;left:12px;right:12px;top:40%;text-align:center;color:var(--dim);font-size:18px;z-index:1;pointer-events:none';el.appendChild(m);}
       if(a&&a.display<0){m.textContent=embMsg(a);m.style.display='block';}else{m.style.display='none';}
+      var lb=el.querySelector('.chuLabel');
+      if(!lb){lb=document.createElement('div');lb.className='chuLabel';lb.style.cssText='position:absolute;left:0;right:0;top:45%;text-align:center;color:var(--dim);opacity:.4;font-size:30px;letter-spacing:.18em;font-weight:700;z-index:1;pointer-events:none';lb.textContent=zn==='map'?'MAIN WINDOW':'MEDIA WINDOW';el.appendChild(lb);}
+      lb.style.display=(!a&&embAppTab(el,zn))?'block':'none';
     });
   }
   // ===== taskbar buttons: apps, groups, switching back =====
@@ -2951,7 +3166,7 @@ EXTRAS_JS = r'''(function(){
     if(cur&&cur!==pkg){hist[e.zone]=hist[e.zone].filter(function(p){return p!==cur;});hist[e.zone].push(cur);}
     hist[e.zone]=hist[e.zone].filter(function(p){return p!==pkg;});
     A.embedActivate(pkg);setActiveLocal(e.zone,pkg);
-    if(e.zone==='media'){selectAppTab();}
+    if(e.zone==='media'){selectAppTab(pkg);}
   }
   // Tapping the app that is showing goes back to the one that was there before, so the window never sits empty.
   function hideApp(pkg){
@@ -2961,24 +3176,33 @@ EXTRAS_JS = r'''(function(){
     if(prev){A.embedActivate(prev);setActiveLocal(e.zone,prev);}
     else{A.embedDeactivate(e.zone);setActiveLocal(e.zone,'');}
   }
-  function safeCfg(){var c={on:true,spd:10};try{var s=JSON.parse(localStorage.getItem('chu.safe'));if(s){if(typeof s.on==='boolean'){c.on=s.on;}if(typeof s.spd==='number'){c.spd=s.spd;}}}catch(e){}return c;}
+  function safeCfg(){var c={on:false,spd:0};try{var s=JSON.parse(localStorage.getItem('chu.safe'));if(s){if(typeof s.on==='boolean'){c.on=s.on;}if(typeof s.spd==='number'){c.spd=s.spd;}}}catch(e){}return c;}
   function safeSet(o){var c=safeCfg();for(var k in o){c[k]=o[k];}try{localStorage.setItem('chu.safe',JSON.stringify(c));}catch(e){}}
   function lockedOut(pkg){
-    var c=safeCfg();if(!c.on){return false;}
+    var c=safeCfg();if(!c.on||c.spd<=0){return false;}
     var sp=(window.chuCtx&&window.chuCtx.speed)?window.chuCtx.speed():null;
     if(sp==null||sp*3.6<=c.spd){return false;}
     var cat='';try{cat=A.appCategory(pkg);}catch(e){}
     return cat==='game'||cat==='video';
   }
   function defZone(pkg){var z='map';try{z=A.appZone(pkg)||'map';}catch(e){}return z==='media'?'media':'map';}
-  function openApp(pkg){
+  function openApp(pkg,forceZone){
     if(lockedOut(pkg)){say('Games and video are only available when parked');return;}
-    if(embFind(pkg)){showApp(pkg);return;}
+    var e=embFind(pkg);
+    if(e&&(!forceZone||e.zone===forceZone)){showApp(pkg);return;}
     if(emb.state!==2){say('Shizuku is not running, opening full screen');A.launch(pkg);return;}
-    var zone=defZone(pkg);
-    emb.zones.push({zone:zone,pkg:pkg,display:-1,note:'',active:false});
+    var zone=forceZone||defZone(pkg);
+    if(e){e.zone=zone;e.active=false;}else{emb.zones.push({zone:zone,pkg:pkg,display:-1,note:'',active:false});}
     A.embedAdd(zone,pkg);
     setTimeout(function(){showApp(pkg);embRefresh();},250);
+  }
+  window.chuTabApp=function(pkg){if(suppressTab){return;}openApp(pkg,'media');};
+  function claudeVoice(){
+    var pkg='com.anthropic.claude';
+    if(emb.state!==2){A.assistNow('key');return;}
+    var e=embFind(pkg);
+    if(!e||!e.active){openApp(pkg);}
+    setTimeout(function(){try{A.embedVoice(pkg);}catch(x){A.assistNow('key');}},1200);
   }
   function embTap(pkg){
     var e=embFind(pkg);
@@ -3019,7 +3243,7 @@ EXTRAS_JS = r'''(function(){
       var b=e.target.closest?e.target.closest('.ic'):null;if(!b){return;}
       var it=itemById(b.getAttribute('data-id'));if(!it||(appsOf(it).length<2&&it.a!=='claude')){return;}
       b.classList.add('chu-hold');
-      holdT=setTimeout(function(){holdT=null;b.classList.remove('chu-hold');suppress=true;if(it.a==='claude'){A.assistNow('key');}else{pickFromGroup(it);}},2000);
+      holdT=setTimeout(function(){holdT=null;b.classList.remove('chu-hold');suppress=true;if(it.a==='claude'){claudeVoice();}else{pickFromGroup(it);}},2000);
     });
     ['pointerup','pointercancel','pointerleave'].forEach(function(ev){strip.addEventListener(ev,function(){clearHold();if(suppress){setTimeout(function(){suppress=false;},500);}});});
     strip.addEventListener('click',function(e){if(suppress){suppress=false;e.stopPropagation();e.preventDefault();}},true);
@@ -3035,8 +3259,7 @@ EXTRAS_JS = r'''(function(){
       if(el&&!el.hidden&&!blocked){
         var b=el.getBoundingClientRect(),tb=el.querySelector('.tabs'),top=b.top;
         if(tb&&tb.offsetParent!==null){top=tb.getBoundingClientRect().bottom;}
-        var tabsAll=el.querySelectorAll('.tab'),selT=el.querySelector('.tab[aria-selected="true"]');
-        var appTab=!(zn==='media'&&tabsAll.length&&selT!==tabsAll[0]);
+        var appTab=embAppTab(el,zn);
         if(appTab&&b.width>100&&b.bottom-top>120){vis=true;r={left:b.left+3,top:top+3,right:b.right-3,bottom:b.bottom-3};}
       }
       try{A.embedRect(zn,Math.round(r.left),Math.round(r.top),Math.round(r.right),Math.round(r.bottom),vis);}catch(e){}
@@ -3084,7 +3307,7 @@ EXTRAS_JS = r'''(function(){
         ed.appendChild(r);
       });
       if(it.a==='claude'){
-        ed.appendChild(H.mk('div','hint','Tap: opens Claude in its window, keeping your conversation going. Hold for 2 seconds: starts listening, like holding the power button (needs Claude set as your default assistant in Android; it appears as a pop-up).'));
+        ed.appendChild(H.mk('div','hint','Tap: opens Claude in its window, keeping your conversation going. Hold for 2 seconds: opens Claude in its window and presses its voice button. If CHU cannot find that button it uses the system assistant instead (a pop-up, like holding the power button).'));
       }else{
         ed.appendChild(H.btn('+ Add app to this button',function(){
           H.pick(function(a){
@@ -3115,7 +3338,7 @@ EXTRAS_JS = r'''(function(){
       .catch(function(){if(i+1<RBASES.length){rbGet(path,i+1,ok,fail);}else{fail();}});
   }
   function stationsOf(S){return S.st.split('\n').map(function(l){var p=l.split('|');return {n:(p[0]||'').trim(),u:p.slice(1).join('|').trim()};}).filter(function(x){return x.n;});}
-  function normN(t){return String(t).toLowerCase().replace(/[^a-z0-9]/g,'');}
+  function normN(t){return String(t).toLowerCase().replace(/\b\d{2,3}\s?k(bps)?\b/g,'').replace(/\b(aac\+?|mp3|ogg|flac|hd|hq|lq|stream)\b/g,'').replace(/\b\d{2,3}\.\d\b/g,'').replace(/[^a-z0-9]/g,'');}
   // Turn name-only stations into real links, but only when the match is exact (never guess a different city).
   function radioFix(){
     var ctx=window.chuCtx;if(!ctx||!navigator.onLine){return;}
@@ -3189,9 +3412,12 @@ EXTRAS_JS = r'''(function(){
 
   // ===== parking spot, meter reminder, safety =====
   function parkGet(){try{return JSON.parse(localStorage.getItem('chu.parked'));}catch(e){return null;}}
-  function parkSave(){
-    var c=window.chuCtx,p=(c&&c.place)?c.place():null;if(!p||typeof p.lat!=='number'){return null;}
-    var o={lat:p.lat,lon:p.lon,name:p.name||'',t:Date.now()};
+  function parkSave(useCut){
+    var c=window.chuCtx,p=(c&&c.place)?c.place():null,o=null,pc='';
+    if(useCut){try{pc=A.powerCutLocation();}catch(e){}}
+    if(pc){try{var j=JSON.parse(pc);if(j&&typeof j.lat==='number'&&(j.lat!==0||j.lon!==0)){o={lat:j.lat,lon:j.lon,name:(p&&p.name)?p.name:'',t:j.t};}}catch(e){}}
+    if(!o&&p&&typeof p.lat==='number'){o={lat:p.lat,lon:p.lon,name:p.name||'',t:Date.now()};}
+    if(!o){return null;}
     try{localStorage.setItem('chu.parked',JSON.stringify(o));}catch(e){}
     return o;
   }
@@ -3203,20 +3429,23 @@ EXTRAS_JS = r'''(function(){
     try{A.scheduleReminder(m,'Parking meter: about '+w+' minutes left');}catch(e){}
     say('Meter reminder set for '+m+' minutes from now');
   }
-  function parkDialog(){
+  function parkDialog(auto){
     var p=document.getElementById('pick');if(!p){return;}
     p.textContent='';var c=document.createElement('div');c.className='pickc';
-    var t=document.createElement('b');t.textContent='Engine off. Remember where you parked?';c.appendChild(t);
-    function btn(label,fn){var b=document.createElement('button');b.type='button';b.className='prow';b.textContent=label;b.addEventListener('click',function(){p.hidden=true;fn();});c.appendChild(b);}
-    btn('Save my parking spot',function(){say(parkSave()?'Parking spot saved':'No GPS fix yet');});
-    [[30,'30 minutes'],[60,'1 hour'],[120,'2 hours']].forEach(function(x){btn('Save spot and set a meter reminder: '+x[1],function(){say(parkSave()?'Parking spot saved':'No GPS fix yet');startMeter(x[0]);});});
-    var n=document.createElement('button');n.type='button';n.className='b';n.textContent='Not now';n.addEventListener('click',function(){p.hidden=true;});c.appendChild(n);
+    var t=document.createElement('b');t.textContent=auto?'Engine off. Your parking spot is saved.':'Remember where you parked?';c.appendChild(t);
+    var timer=null;
+    function close(){if(timer){clearTimeout(timer);}p.hidden=true;}
+    function btn(label,fn){var b=document.createElement('button');b.type='button';b.className='prow';b.textContent=label;b.addEventListener('click',function(){close();fn();});c.appendChild(b);}
+    if(!auto){btn('Save my parking spot',function(){say(parkSave(false)?'Parking spot saved':'No GPS fix yet');});}
+    [[30,'30 minutes'],[60,'1 hour'],[120,'2 hours'],[240,'4 hours'],[1440,'24 hours (all day)']].forEach(function(x){btn('Meter reminder: '+x[1],function(){if(!auto){parkSave(false);}startMeter(x[0]);});});
+    var n=document.createElement('button');n.type='button';n.className='b';n.textContent=auto?'Done':'Not now';n.addEventListener('click',close);c.appendChild(n);
     p.appendChild(c);p.hidden=false;
+    if(auto){timer=setTimeout(function(){p.hidden=true;},40000);}
   }
   window.chuLastMove=0;
   setInterval(function(){var sp=(window.chuCtx&&window.chuCtx.speed)?window.chuCtx.speed():null;if(sp!=null&&sp>2){window.chuLastMove=Date.now();}},2000);
   // The tablet loses car power when the engine stops. Only ask if the car was moving a few minutes ago.
-  window.chuParked=function(){if(Date.now()-window.chuLastMove<5*60000){parkDialog();}};
+  window.chuParked=function(){if(Date.now()-window.chuLastMove<5*60000){var o=parkSave(true);parkDialog(!!o);}};
   window.chuUI.parking=function(g,H){
     var info=H.mk('div','hint','');
     function ago(t){var m=Math.round((Date.now()-t)/60000);return m<1?'just now':(m<60?m+' min ago':(Math.round(m/6)/10)+' h ago');}
@@ -3227,7 +3456,7 @@ EXTRAS_JS = r'''(function(){
     r.appendChild(H.btn('Share location',function(){var o=parkGet();if(o){A.shareText('I parked here: '+mapLink(o));}else{H.toast('Save a spot first');}}));
     r.appendChild(H.btn('Clear',function(){try{localStorage.removeItem('chu.parked');}catch(e){}show();}));
     g.appendChild(r);
-    g.appendChild(delayRow(H,'Meter time',' min',480,function(){return meterCfg().m;},function(v){meterSet({m:v});}));
+    g.appendChild(delayRow(H,'Meter time (1440 = 24 hours)',' min',1440,function(){return meterCfg().m;},function(v){meterSet({m:v});}));
     g.appendChild(delayRow(H,'Warn me before',' min',60,function(){return meterCfg().w;},function(v){meterSet({w:v});}));
     var r2=H.mk('div','erow');
     r2.appendChild(H.btn('Start meter reminder',function(){startMeter(meterCfg().m);}));
@@ -3235,7 +3464,7 @@ EXTRAS_JS = r'''(function(){
     r2.appendChild(H.btn('Show the engine-off prompt',function(){parkDialog();}));
     g.appendChild(r2);
     g.appendChild(H.check('Only allow games and video when parked',function(){return safeCfg().on;},function(v){safeSet({on:v});}));
-    g.appendChild(delayRow(H,'Counts as moving above',' km/h',40,function(){return safeCfg().spd;},function(v){safeSet({spd:v});}));
+    g.appendChild(delayRow(H,'Counts as moving above (0 = off)',' km/h',40,function(){return safeCfg().spd;},function(v){safeSet({spd:v});}));
   };
 
   // ===== night dimming below the normal minimum (Android Extra dim) =====
@@ -3245,6 +3474,103 @@ EXTRAS_JS = r'''(function(){
     if(lvl===dimLvl){return;}
     dimLvl=lvl;clearTimeout(dimT);
     dimT=setTimeout(function(){var ok=false;try{ok=A.extraDim(lvl);}catch(e){}if(!ok){dimLvl=-1;}},500);
+  };
+
+  // ===== window roles: Main, Media, Information =====
+  function layCfg(){
+    var c={info:0};
+    try{var s=JSON.parse(localStorage.getItem('chu.lay'));if(s&&(s.info===1||s.info===2||s.info===3)){c.info=s.info;}}catch(e){}
+    if(!c.info){var n=0,l=(window.chuCtx&&window.chuCtx.lay)?window.chuCtx.lay():[];for(var i=0;i<l.length;i++){if(/^i\d$/.test(l[i])){n++;}}c.info=Math.max(1,Math.min(3,n||1));}
+    return c;
+  }
+  function layWanted(I){var a=[],k;for(k=1;k<=I;k++){a.push('i'+k);}a.push('media');a.push('map');while([2,3,4,6,8].indexOf(a.length)<0){a.push('radar');}return a;}
+  function layEnsure(){
+    var c=window.chuCtx;if(!c||!c.setLay){return;}
+    var want=layWanted(layCfg().info);
+    if(JSON.stringify(c.lay())!==JSON.stringify(want)){c.setLay(want);}
+  }
+  window.chuLayout=function(){
+    var c=window.chuCtx;if(!c){return;}
+    var b=document.body;if(b.classList.contains('focus')||b.classList.contains('narrow')){return;}
+    var S=c.get(),I=layCfg().info,dash=document.getElementById('dash');if(!dash){return;}
+    var tw=S.tbw+'px',names=['ia','ib','ic'],cols=[],r1=[],r2=[],k;
+    for(k=0;k<I;k++){cols.push('minmax('+(I===1?260:130)+'px,'+(S.lw/I)+'%)');r1.push(names[k]);r2.push('am');}
+    cols.push('1fr');r1.push('main');r2.push('main');
+    var cs=cols.join(' ');
+    dash.style.gridTemplateColumns=S.tbl?tw+' '+cs:cs+' '+tw;
+    dash.style.gridTemplateRows='minmax(0,'+S.th+'fr) minmax(0,'+(100-S.th)+'fr)';
+    var a1=(S.tbl?'st ':'')+r1.join(' ')+(S.tbl?'':' st'),a2=(S.tbl?'st ':'')+r2.join(' ')+(S.tbl?'':' st');
+    dash.style.gridTemplateAreas='"'+a1+'" "'+a2+'"';
+    function put(id,area){var el=document.getElementById('w-'+id);if(!el){return;}if(area){el.hidden=false;el.style.gridArea=area;}else{el.hidden=true;}}
+    put('map','main');put('media','am');
+    ['i1','i2','i3'].forEach(function(id,j){put(id,j<I?names[j]:'');});
+    put('i4','');put('apps','');put('radar','');put('navwin','');
+  };
+  layEnsure();
+  function flipSec(){try{var v=parseInt(localStorage.getItem('chu.flip'),10);return isNaN(v)?0:v;}catch(e){return 0;}}
+  var flipN=0;
+  setInterval(function(){
+    var sec=flipSec();if(sec<=0){flipN=0;return;}
+    flipN+=1;if(flipN<sec){return;}flipN=0;
+    ['i1','i2','i3','i4'].forEach(function(id){var w=document.getElementById('w-'+id),t=document.getElementById('info-'+id);if(w&&!w.hidden&&t){t.click();}});
+  },1000);
+  window.chuUI.layout=function(g,H){
+    g.appendChild(H.mk('div','hint','The Main window (your map app) is always the large one. The Media window sits under the Information windows. Adding Information windows never shrinks the Main window.'));
+    g.appendChild(H.field('Information windows',H.sel([['1','1'],['2','2'],['3','3']],String(layCfg().info),function(v){try{localStorage.setItem('chu.lay',JSON.stringify({info:+v}));}catch(e){}layEnsure();if(window.chuLayout){window.chuLayout();}})));
+    g.appendChild(delayRow(H,'Flip pages every',' sec',60,flipSec,function(v){try{localStorage.setItem('chu.flip',String(v));}catch(e){}}));
+    g.appendChild(H.mk('div','hint','0 = pages only change when you tap an Information window. What each page shows is set under Advanced > Info pages (it includes trip time, average speed and top speed).'));
+  };
+
+  // ===== trip statistics for the information pages =====
+  var trip={sec:0,max:0};
+  window.chuTripReset=function(){trip.sec=0;trip.max=0;};
+  setInterval(function(){
+    var c=window.chuCtx;if(!c||!c.speed){return;}
+    var sp=c.speed();if(sp==null){return;}
+    if(sp>1){trip.sec+=1;}
+    var kmh=sp*3.6;if(kmh>trip.max&&kmh<300){trip.max=kmh;}
+  },1000);
+  window.chuTripVal=function(k){
+    var c=window.chuCtx,km=(c&&c.trip)?c.trip():0;
+    if(k==='time'){var m=Math.floor(trip.sec/60);return Math.floor(m/60)+':'+('0'+(m%60)).slice(-2);}
+    if(k==='avg'){return trip.sec>30?String(Math.round(km/(trip.sec/3600))):'--';}
+    if(k==='max'){return String(Math.round(trip.max));}
+    return '--';
+  };
+
+  // ===== media buttons: App and Radio =====
+  window.chuUI.mediaTabs=function(g,H){
+    var ctx=window.chuCtx;if(!ctx){return;}
+    g.appendChild(H.mk('div','hint','The big buttons across the top of the Media window. An App button opens that app in the Media window (Spotify, a UHF app, a scanner app and so on). Radio opens your radio stations. The buttons share the width equally, so two are very large and more simply get narrower.'));
+    var list=H.mk('div',null);
+    function done(){ctx.save();ctx.media();}
+    function useMedia(pkg){var e=embFind(pkg);if(!e||e.zone!=='media'){A.embedAdd('media',pkg);setTimeout(embRefresh,300);}}
+    function render(){
+      list.textContent='';
+      ctx.get().mb.forEach(function(b,i){
+        var ed=H.mk('div','ed'),top=H.mk('div','erow');
+        var nm=document.createElement('input');nm.className='in';nm.type='text';nm.value=b.n||'';nm.placeholder='Button name';
+        nm.addEventListener('input',function(){b.n=nm.value;done();});
+        top.appendChild(nm);
+        top.appendChild(H.btn('\u2191',function(){var a=ctx.get().mb;if(i>0){var t=a[i];a[i]=a[i-1];a[i-1]=t;done();render();}}));
+        top.appendChild(H.btn('\u2193',function(){var a=ctx.get().mb;if(i<a.length-1){var t=a[i];a[i]=a[i+1];a[i+1]=t;done();render();}}));
+        top.appendChild(H.btn('\u00d7',function(){var a=ctx.get().mb;if(a.length>1){a.splice(i,1);done();render();}}));
+        ed.appendChild(top);
+        var kinds=[['app','App'],['radio','Radio stations']];
+        if(b.k!=='app'&&b.k!=='radio'){kinds.push([b.k,'Older web button']);}
+        var r=H.mk('div','erow');
+        r.appendChild(H.sel(kinds,b.k,function(v){b.k=v;if(v!=='app'){b.v='';}done();render();}));
+        if(b.k==='app'){
+          r.appendChild(H.mk('span',null,b.v?labelOf(b.v):'No app chosen'));
+          r.appendChild(H.btn('Choose app\u2026',function(){H.pick(function(a){b.v=a.t;if(!b.n||b.n==='New'||b.n==='App'){b.n=a.n;}useMedia(a.t);done();render();});}));
+        }
+        ed.appendChild(r);
+        list.appendChild(ed);
+      });
+    }
+    g.appendChild(list);
+    g.appendChild(H.btn('+ Add media button',function(){var a=ctx.get().mb;if(a.length>=5){H.toast('Five buttons is the most that fit');return;}a.push({k:'app',n:'New',v:'',ic:'music'});done();render();}));
+    render();
   };
 
   // ===== day and night =====
@@ -3309,7 +3635,7 @@ EXTRAS_JS = r'''(function(){
 
   // ===== panels, sliders =====
   var st0=document.createElement('style');
-  st0.textContent='body.chu-blank #w-map .fill{visibility:hidden}body.chu-blank #w-media .embed{visibility:hidden}input[type=range]{touch-action:pan-y}.sl{touch-action:pan-y}@keyframes chuhold{from{box-shadow:inset 0 0 0 0 var(--amber)}to{box-shadow:inset 0 0 0 7px var(--amber)}}.ic.chu-hold{animation:chuhold 2s linear forwards}';
+  st0.textContent='body.chu-blank #w-map .fill{visibility:hidden}body.chu-blank #w-media .embed{visibility:hidden}input[type=range]{touch-action:pan-y}.sl{touch-action:pan-y}@keyframes chuhold{from{box-shadow:inset 0 0 0 0 var(--amber)}to{box-shadow:inset 0 0 0 7px var(--amber)}}.ic.chu-hold{animation:chuhold 2s linear forwards}#w-media .tab{height:68px;min-height:68px;max-height:68px}#w-media .tab .tl{font-size:clamp(15px,calc(9cqw/var(--nb,1)),26px)}#w-media .tab svg,#w-media .tab img{width:30px;height:30px}';
   document.head.appendChild(st0);
   function prevOn(){try{return localStorage.getItem('chu.preview')==='1';}catch(e){return false;}}
   function prevApply(){document.body.classList.toggle('chu-blank',!prevOn());}
@@ -3387,7 +3713,7 @@ def patch_html(src, old, new):
 
 with open("index.html", encoding="utf-8") as f:
     html = f.read()
-html = patch_html(html, "var VER='Alpha 3.1'", "var VER='Alpha 4.0'")
+html = patch_html(html, "var VER='Alpha 3.1'", "var VER='Alpha 4.1'")
 BASIC_NEW = r"""g=grp(body,'LAYOUT',['layout']);secSelects(g);
       if(window.chuUI&&window.chuUI.apps){
         var HB={btn:btn,mk:mk,sel:sel,field:field,check:check,toast:toast,slider:slider,pick:pickApp};
@@ -3403,11 +3729,12 @@ BASIC_NEW = r"""g=grp(body,'LAYOUT',['layout']);secSelects(g);
 NEW_REGION = r"""{D}
       if(adv){
 {SIZES}{COLOURS}{FONTS}      }
-      g=grp(body,'LAYOUT',['layout']);secSelects(g);
+      if(window.chuUI&&window.chuUI.layout){g=grp(body,'LAYOUT');window.chuUI.layout(g,{btn:btn,mk:mk,sel:sel,field:field,check:check,toast:toast,slider:slider,pick:pickApp});}
       if(window.chuUI&&window.chuUI.apps){
         var HB={btn:btn,mk:mk,sel:sel,field:field,check:check,toast:toast,slider:slider,pick:pickApp};
         g=grp(body,'APPS & TASKBAR');window.chuUI.apps(g,HB);
         if(adv){g=grp(body,'WIDGETS');window.chuUI.widgets(g,HB);g=grp(body,'PANEL PREVIEWS');window.chuUI.panels(g,HB);}
+        g=grp(body,'MEDIA BUTTONS');window.chuUI.mediaTabs(g,HB);
         g=grp(body,'RADIO STATIONS');window.chuUI.radio(g,HB);
         g=grp(body,'PARKING & SAFETY');window.chuUI.parking(g,HB);
         g=grp(body,'START-UP');window.chuUI.startup(g,HB);
@@ -3416,8 +3743,8 @@ NEW_REGION = r"""{D}
           g.appendChild(check('Follow GPS for place name, weather and map',function(){return SET.follow;},function(v){SET.follow=v;}));
           g.appendChild(check('Keep the screen on while the dashboard is open',function(){return SET.awake;},function(v){SET.awake=v;if(v)keepAwake();else if(wl){try{wl.release();}catch(e){}}}));
           g.appendChild(check('Lock Settings while the car is moving',function(){return SET.lockon;},function(v){SET.lockon=v;}));
-          g.appendChild(slider('Lock above',5,60,'km/h',function(){return SET.lockspd;},function(v){SET.lockspd=v;},10));
-          g.appendChild(btn('Reset trip distance',function(){S.trip=0;renderInfo();toast('Trip reset');}));
+          g.appendChild(slider('Lock above (0 = never)',0,60,'km/h',function(){return SET.lockspd;},function(v){SET.lockspd=v;},10));
+          g.appendChild(btn('Reset trip distance',function(){S.trip=0;if(window.chuTripReset)window.chuTripReset();renderInfo();toast('Trip reset');}));
           g=grp(body,'INFO PAGES',['sp']);pageEditor(g);
 {BACKUP}          g=grp(body,'LOGS & DIAGNOSTICS');window.chuUI.logs(g,HB);
         }
@@ -3443,9 +3770,9 @@ EXTRA_PATCHES = [
     (r"""if(it.a==='win')row.appendChild(sel([['M','Main area (map moves left)'],['R','Right side'],['L','Left side'],['F','Floating']],it.pos||'M',function(v){it.pos=v;saveS();}));""", r""""""),
     (r"""'Open app in a window'""", r"""'Open app in its window'"""),
     (r""",{id:'full',n:'Full',a:'full',v:'',ic:'full'}""", r""""""),
-    (r"""m3:false,""", r"""m3:false,m4:false,m5:false,m6:false,"""),
+    (r"""m3:false,""", r"""m3:false,m4:false,m5:false,m6:false,m7:false,"""),
     (r"""if(!SET.tbi.some(function(x){return x.a==='settings';}))SET.tbi.push(""",
-     r"""if(!SET.m6){SET.m6=true;SET.mb=[{k:'spotify',n:'App',v:'',ic:'music'},{k:'radio',n:'Radio',v:'',ic:'radio'},{k:'now',n:'Now playing',v:'',ic:'music'}];}if(!SET.m5){SET.m5=true;if(SET.th>=28)SET.th=20;}if(!SET.m4){SET.m4=true;SET.tbi=SET.tbi.filter(function(x){return x.a!=='full';});}SET.tbi.forEach(function(x){if(x.a==='open'&&/^[A-Za-z][\w]*(\.[A-Za-z][\w]*)+$/.test(x.v||''))x.a='win';});if(!SET.tbi.some(function(x){return x.a==='settings';}))SET.tbi.push("""),
+     r"""if(!SET.m7){SET.m7=true;SET.mb=[{k:'app',n:'Spotify',v:'com.spotify.music',ic:'music'},{k:'radio',n:'Radio',v:'',ic:'radio'}];}if(!SET.m6){SET.m6=true;SET.mb=[{k:'spotify',n:'App',v:'',ic:'music'},{k:'radio',n:'Radio',v:'',ic:'radio'},{k:'now',n:'Now playing',v:'',ic:'music'}];}if(!SET.m5){SET.m5=true;if(SET.th>=28)SET.th=20;}if(!SET.m4){SET.m4=true;SET.tbi=SET.tbi.filter(function(x){return x.a!=='full';});}SET.tbi.forEach(function(x){if(x.a==='open'&&/^[A-Za-z][\w]*(\.[A-Za-z][\w]*)+$/.test(x.v||''))x.a='win';});if(!SET.tbi.some(function(x){return x.a==='settings';}))SET.tbi.push("""),
     (r"""if(SET.asrc==='light'&&APP)g.appendChild(slider('Night when darker than',1,200,' lux',function(){return SET.lux;},function(v){SET.lux=v;},20));""",
      r"""if(window.chuUI&&window.chuUI.luxBasic){var H0={mk:mk,look:applyLook};if(SET.asrc==='light'&&APP)window.chuUI.luxBasic(g,H0);if(SET.asrc==='sun')window.chuUI.sunBasic(g,H0);}"""),
     (r"""return n<a||n>=b;""", r"""var D=window.chuSunDelay?window.chuSunDelay():0;return n<a+D||n>=b+D;"""),
@@ -3459,8 +3786,14 @@ EXTRA_PATCHES = [
     (r"""Android.setBrightness(night?SET.bnight:SET.bday);""",
      r"""var bp=night?SET.bnight:SET.bday;Android.setBrightness(bp<20?5:bp);if(window.chuDim){window.chuDim(bp);}"""),
     (r"""lw:32,th:28,""", r"""lw:32,th:20,"""),
+    (r"""function apply(){""", r"""function apply(){applyOrig();if(window.chuLayout){window.chuLayout();}}function applyOrig(){"""),
+    (r"""var t=mk('button','tab');t.type='button';t.setAttribute('role','tab');""", r"""var t=mk('button','tab');t.type='button';t.setAttribute('role','tab');t.setAttribute('data-k',b.k);t.setAttribute('data-v',b.v||'');"""),
+    (r"""mact=i;showMedia();});""", r"""mact=i;showMedia();if(b.k==='app'&&window.chuTabApp){window.chuTabApp(b.v);}});"""),
+    (r"""net:'Connection'};""", r"""net:'Connection',triptime:'Trip time',avgspeed:'Average speed',maxspeed:'Top speed'};"""),
+    (r"""else if(id==='net'){""", r"""else if(id==='triptime'){c.appendChild(dv('v',window.chuTripVal?window.chuTripVal('time'):'--'));c.appendChild(dv('l2','trip time'));}else if(id==='avgspeed'){c.appendChild(dv('v',window.chuTripVal?window.chuTripVal('avg'):'--'));c.appendChild(dv('l2','avg km/h'));}else if(id==='maxspeed'){c.appendChild(dv('v',window.chuTripVal?window.chuTripVal('max'):'--'));c.appendChild(dv('l2','top km/h'));}else if(id==='net'){"""),
+    (r"""if(SET.lockon&&S.speed!=null""", r"""if(SET.lockon&&SET.lockspd>0&&S.speed!=null"""),
     (r"""lay.forEach(function(id,n){g.appendChild(slider('Border, section '+(n+1),0,10,'px',function(){return SET.bw[n];},function(v){SET.bw[n]=v;},1));});""", r""""""),
-    (r"""function saveS(){try{localStorage.setItem('dash.set2',JSON.stringify(SET));}catch(e){}}""", r"""function saveS(){try{localStorage.setItem('dash.set2',JSON.stringify(SET));}catch(e){}}window.chuCtx={get:function(){return SET;},save:saveS,strip:function(){renderStrip();},media:function(){buildMedia();},icons:ICN,speed:function(){return S.speed;},place:function(){return pos;}};"""),
+    (r"""function saveS(){try{localStorage.setItem('dash.set2',JSON.stringify(SET));}catch(e){}}""", r"""function saveS(){try{localStorage.setItem('dash.set2',JSON.stringify(SET));}catch(e){}}window.chuCtx={get:function(){return SET;},save:saveS,strip:function(){renderStrip();},media:function(){buildMedia();},icons:ICN,speed:function(){return S.speed;},place:function(){return pos;},trip:function(){return S.trip;},lay:function(){return lay;},setLay:function(a){lay=a;saveL();apply();}};"""),
     (r"""function(v){SET.th=v;},28));""", r"""function(v){SET.th=v;},20));"""),
 ]
 for _o, _n in EXTRA_PATCHES:
