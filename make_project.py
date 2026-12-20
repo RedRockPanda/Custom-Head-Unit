@@ -43,8 +43,8 @@ android {
         applicationId 'com.customheadunit.app'
         minSdk 26
         targetSdk 34
-        versionCode 14
-        versionName '4.1-alpha'
+        versionCode 15
+        versionName '4.2-alpha'
     }
     signingConfigs {
         debug {
@@ -252,6 +252,20 @@ public class MainActivity extends Activity {
     private final Map<String, AppWidgetHostView> wviews = new HashMap<String, AppWidgetHostView>();
     private final Map<String, String> lastRect = new HashMap<String, String>();
     private Embed embed;
+    private final float[] grav = new float[3];
+    private Sensor gravSensor;
+    private final SensorEventListener gravListener = new SensorEventListener() {
+        @Override
+        public void onSensorChanged(SensorEvent e) {
+            grav[0] = e.values[0];
+            grav[1] = e.values[1];
+            grav[2] = e.values[2];
+        }
+
+        @Override
+        public void onAccuracyChanged(Sensor s, int a) {
+        }
+    };
     private BroadcastReceiver powerRx;
     private volatile String pendingZone = null;
     private volatile int pendingId = -1;
@@ -348,6 +362,10 @@ public class MainActivity extends Activity {
 
         sm = (SensorManager) getSystemService(Context.SENSOR_SERVICE);
         lightSensor = sm.getDefaultSensor(Sensor.TYPE_LIGHT);
+        gravSensor = sm.getDefaultSensor(Sensor.TYPE_GRAVITY);
+        if (gravSensor == null) {
+            gravSensor = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+        }
 
         List<String> need = new ArrayList<String>();
         if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
@@ -434,12 +452,18 @@ public class MainActivity extends Activity {
         if (lightSensor != null) {
             sm.registerListener(lightListener, lightSensor, SensorManager.SENSOR_DELAY_NORMAL);
         }
+        if (gravSensor != null) {
+            sm.registerListener(gravListener, gravSensor, SensorManager.SENSOR_DELAY_NORMAL);
+        }
     }
 
     @Override
     protected void onPause() {
         if (lightSensor != null) {
             sm.unregisterListener(lightListener);
+        }
+        if (gravSensor != null) {
+            sm.unregisterListener(gravListener);
         }
         super.onPause();
     }
@@ -988,6 +1012,53 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void embedRestart(String pkg) {
             embed.restart(pkg);
+        }
+
+        @JavascriptInterface
+        public void embedText(String pkg, String text) {
+            embed.text(pkg, text);
+        }
+
+        @JavascriptInterface
+        public void embedKey(String pkg, int code) {
+            embed.key(pkg, code);
+        }
+
+        @JavascriptInterface
+        public String embedFocus() {
+            return embed.focusPkg();
+        }
+
+        @JavascriptInterface
+        public void embedRefresh() {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    embed.refresh();
+                }
+            });
+        }
+
+        // Gravity as seen from the screen (x right, y up, z out of the screen), for the slope readout.
+        @JavascriptInterface
+        public String tilt() {
+            float x = grav[0];
+            float y = grav[1];
+            float z = grav[2];
+            float sx = x;
+            float sy = y;
+            int rot = getWindowManager().getDefaultDisplay().getRotation();
+            if (rot == android.view.Surface.ROTATION_90) {
+                sx = y;
+                sy = -x;
+            } else if (rot == android.view.Surface.ROTATION_180) {
+                sx = -x;
+                sy = -y;
+            } else if (rot == android.view.Surface.ROTATION_270) {
+                sx = -y;
+                sy = x;
+            }
+            return sx + "," + sy + "," + z;
         }
 
         @JavascriptInterface
@@ -2495,6 +2566,7 @@ public final class Embed {
             return;
         }
         if (z.displayId >= 0) {
+            HLog.w("embed", "attach " + z.pkg + " display=" + z.displayId + " size=" + z.w + "x" + z.h);
             sendSurface(z, s);
             bringFront(z);
             return;
@@ -2879,6 +2951,54 @@ public final class Embed {
         });
     }
 
+    public String focusPkg() {
+        return lastTouch;
+    }
+
+    public void text(final String pkg, final String text) {
+        final Zone z = zones.get(pkg);
+        final IBinder b = svc;
+        if (z == null || b == null || z.displayId < 0) {
+            return;
+        }
+        exec.execute(new Runnable() {
+            @Override
+            public void run() {
+                Parcel d = Parcel.obtain();
+                Parcel r = Parcel.obtain();
+                try {
+                    d.writeInterfaceToken(VdService.DESC);
+                    d.writeInt(z.displayId);
+                    d.writeString(text);
+                    b.transact(VdService.TEXT, d, r, 0);
+                } catch (Throwable t) {
+                    HLog.w("embed", "text failed: " + t);
+                } finally {
+                    d.recycle();
+                    r.recycle();
+                }
+            }
+        });
+    }
+
+    // Re-attach everything that should be showing (after the screen wakes, or a window changes).
+    public void refresh() {
+        for (Zone z : zones.values()) {
+            if (z.view.getVisibility() != View.VISIBLE) {
+                continue;
+            }
+            Surface s = z.surface;
+            if (z.displayId >= 0 && s != null && s.isValid()) {
+                z.view.requestLayout();
+                sendSurface(z, s);
+                z.lastFront = 0;
+                bringFront(z);
+            } else {
+                attempt(z);
+            }
+        }
+    }
+
     public void restart(final String pkg) {
         final Zone z = zones.get(pkg);
         final IBinder b = svc;
@@ -3015,7 +3135,7 @@ EXTRAS_JS = r'''(function(){
 
   // Keep each native widget on top of its dashboard zone, and hide it when the zone is not on screen.
   setInterval(function(){
-    var pk=document.getElementById('pick'),blocked=!!(pk&&!pk.hidden);
+    var pk=document.getElementById('pick'),blocked=!!((pk&&!pk.hidden)||window.chuGamesOpen);
     cur.forEach(function(w){
       var el=document.getElementById('w-'+w.zone),vis=false,r={left:0,top:0,right:0,bottom:0};
       if(el&&!el.hidden&&!blocked){var b=el.getBoundingClientRect(),tb=el.querySelector('.tabs'),top=b.top;if(tb){top=tb.getBoundingClientRect().bottom;}if(b.width>60&&b.bottom-top>60){vis=true;r={left:b.left,top:top,right:b.right,bottom:b.bottom};}}
@@ -3167,6 +3287,7 @@ EXTRAS_JS = r'''(function(){
     hist[e.zone]=hist[e.zone].filter(function(p){return p!==pkg;});
     A.embedActivate(pkg);setActiveLocal(e.zone,pkg);
     if(e.zone==='media'){selectAppTab(pkg);}
+    setTimeout(function(){try{A.embedRefresh();}catch(x){}},800);
   }
   // Tapping the app that is showing goes back to the one that was there before, so the window never sits empty.
   function hideApp(pkg){
@@ -3211,6 +3332,8 @@ EXTRAS_JS = r'''(function(){
     setTimeout(embRefresh,200);
   }
   window.chuAct=function(it,pk){
+    if(it.a==='kb'){toggleKb();return true;}
+    if(it.a==='games'){if(window.chuGames){window.chuGames.open();}return true;}
     if(it.a!=='win'&&it.a!=='open'&&it.a!=='claude'){return false;}
     var list=appsOf(it);
     if(!list.length){say('Choose an app for this button: Settings > Apps & taskbar');return true;}
@@ -3252,7 +3375,7 @@ EXTRAS_JS = r'''(function(){
   embRefresh();
   setInterval(function(){try{A.embedTick();}catch(e){}embRefresh();embDecorate();},2000);
   setInterval(function(){
-    var pk=document.getElementById('pick'),blocked=!!(pk&&!pk.hidden);
+    var pk=document.getElementById('pick'),blocked=!!((pk&&!pk.hidden)||window.chuGamesOpen);
     ['media','map'].forEach(function(zn){
       if(!emb.zones.some(function(z){return z.zone===zn;})){return;}
       var el=document.getElementById('w-'+zn),vis=false,r={left:0,top:0,right:0,bottom:0};
@@ -3260,7 +3383,7 @@ EXTRAS_JS = r'''(function(){
         var b=el.getBoundingClientRect(),tb=el.querySelector('.tabs'),top=b.top;
         if(tb&&tb.offsetParent!==null){top=tb.getBoundingClientRect().bottom;}
         var appTab=embAppTab(el,zn);
-        if(appTab&&b.width>100&&b.bottom-top>120){vis=true;r={left:b.left+3,top:top+3,right:b.right-3,bottom:b.bottom-3};}
+        if(appTab&&b.width>100&&b.bottom-top>120){vis=true;r={left:b.left+3,top:top+3,right:b.right-3,bottom:b.bottom-3-((kb.open&&kb.zone===zn)?KBH+6:0)};}
       }
       try{A.embedRect(zn,Math.round(r.left),Math.round(r.top),Math.round(r.right),Math.round(r.bottom),vis);}catch(e){}
     });
@@ -3272,6 +3395,8 @@ EXTRAS_JS = r'''(function(){
     if(it.a==='mode'){return 'Switches between day and night';}
     if(it.a==='settings'){return 'Opens Settings (this button always stays)';}
     if(it.a==='full'){return 'Full screen on and off';}
+    if(it.a==='kb'){return 'Opens the built-in keyboard for the app you touched last';}
+    if(it.a==='games'){return 'Opens the road trip games';}
     return 'Opens a link';
   }
   var FINDS=[['OBD2 and car gauges','OBD2 bluetooth car scanner'],['Dash cam and reverse camera','USB camera dash cam viewer'],['Radio scanner and UHF','radio scanner police fire'],['Road trip and trivia games','road trip trivia games'],['Tyre pressure (TPMS)','bluetooth tyre pressure monitor'],['Retro game emulators','retro game emulator']];
@@ -3282,6 +3407,7 @@ EXTRAS_JS = r'''(function(){
     embRefresh();st.textContent=stText();
     g.appendChild(st);
     g.appendChild(H.btn('Allow Shizuku access',function(){A.embedPermission();}));
+    g.appendChild(H.check('Built-in keyboard (taskbar Keyboard button)',function(){return kbCfg().on;},function(v){try{localStorage.setItem('chu.kb',JSON.stringify({on:v}));}catch(e){}if(!v){kbClose();}}));
     g.appendChild(H.mk('div','hint','Each row is a button on the taskbar. Every app picks a window by type (maps, games and video in the Map window; phone, messages, music, Claude and similar in the Media window), and you can change it. Give one button two or more apps (for example Waze and Google Maps): tap it for the one you used last, or hold it for 2 seconds to pick another. Tap an app that is showing to go back to the one before it.'));
     function done(){ctx.save();ctx.strip();}
     function move(i,d){var t=ctx.get().tbi,j=i+d;if(j<0||j>=t.length){return;}var x=t[i];t[i]=t[j];t[j]=x;done();render();}
@@ -3508,11 +3634,36 @@ EXTRAS_JS = r'''(function(){
   };
   layEnsure();
   function flipSec(){try{var v=parseInt(localStorage.getItem('chu.flip'),10);return isNaN(v)?0:v;}catch(e){return 0;}}
-  var flipN=0;
+  var tileN={},tilePaused={};
+  function infoAll(){var o={};try{o=JSON.parse(localStorage.getItem('chu.info'))||{};}catch(e){}return o;}
+  function infoCfg(id){return infoAll()[id]||{};}
+  function infoCfgSet(id,v){var o=infoAll();o[id]=v;try{localStorage.setItem('chu.info',JSON.stringify(o));}catch(e){}}
+  function infoApply(id){
+    var c=infoCfg(id),ctx=window.chuCtx;if(!ctx||!c.items||!c.items.length){return;}
+    var per=Math.max(1,Math.min(4,c.per||1)),pages=[],i;
+    for(i=0;i<c.items.length;i+=per){pages.push(c.items.slice(i,i+per));}
+    var n=ctx.lay().indexOf(id);if(n<0){return;}
+    ctx.get().sp[n]=pages;ctx.save();if(ctx.render){ctx.render();}
+  }
+  function tileCtl(w,id){
+    var c=infoCfg(id),sec=(typeof c.sec==='number')?c.sec:flipSec(),d=w.querySelector('.chuTileCtl');
+    if(!d){
+      d=document.createElement('button');d.type='button';d.className='chuTileCtl';
+      d.style.cssText='position:absolute;left:8px;bottom:8px;z-index:3;width:46px;height:36px;border-radius:10px;border:1px solid var(--edge);background:var(--pan2);color:var(--amber);font-size:18px;cursor:pointer;opacity:.85';
+      d.addEventListener('click',function(e){e.stopPropagation();tilePaused[id]=!tilePaused[id];});
+      w.appendChild(d);
+    }
+    d.style.display=sec>0?'block':'none';d.textContent=tilePaused[id]?'\u25b6':'\u23f8';
+  }
   setInterval(function(){
-    var sec=flipSec();if(sec<=0){flipN=0;return;}
-    flipN+=1;if(flipN<sec){return;}flipN=0;
-    ['i1','i2','i3','i4'].forEach(function(id){var w=document.getElementById('w-'+id),t=document.getElementById('info-'+id);if(w&&!w.hidden&&t){t.click();}});
+    ['i1','i2','i3'].forEach(function(id){
+      var w=document.getElementById('w-'+id),t=document.getElementById('info-'+id);
+      if(!w||w.hidden||!t){return;}
+      tileCtl(w,id);
+      var c=infoCfg(id),sec=(typeof c.sec==='number')?c.sec:flipSec();
+      if(sec<=0||tilePaused[id]){tileN[id]=0;return;}
+      tileN[id]=(tileN[id]||0)+1;if(tileN[id]<sec){return;}tileN[id]=0;t.click();
+    });
   },1000);
   window.chuUI.layout=function(g,H){
     g.appendChild(H.mk('div','hint','The Main window (your map app) is always the large one. The Media window sits under the Information windows. Adding Information windows never shrinks the Main window.'));
@@ -3572,6 +3723,145 @@ EXTRAS_JS = r'''(function(){
     g.appendChild(H.btn('+ Add media button',function(){var a=ctx.get().mb;if(a.length>=5){H.toast('Five buttons is the most that fit');return;}a.push({k:'app',n:'New',v:'',ic:'music'});done();render();}));
     render();
   };
+
+  // ===== information windows: items, items per page, own timer =====
+  var INFO_ITEMS=[['place','Place'],['time','Time'],['weather','Weather'],['temp','Temperature'],['speed','Speed'],['heading','Heading'],['compass','Compass'],['trip','Trip distance'],['triptime','Trip time'],['avgspeed','Average speed'],['maxspeed','Top speed'],['slope','Slope'],['sun','Sunrise and sunset'],['date','Date'],['battery','Tablet battery'],['net','Connection']];
+  window.chuUI.infoWin=function(g,H){
+    g.appendChild(H.mk('div','hint','Choose what each Information window shows. Items per page: 1 shows one big item at a time, 2 to 4 show several together. The flip timer belongs to each window (0 = only when you tap it). A small pause button appears on a window while its timer is running.'));
+    var I=layCfg().info;
+    ['i1','i2','i3'].slice(0,I).forEach(function(id,k){
+      var box=H.mk('div','ed');box.appendChild(H.mk('b',null,'Information window '+(k+1)));
+      var c=infoCfg(id),items=c.items||[],chips=H.mk('div','pr');
+      INFO_ITEMS.forEach(function(it){
+        var l=document.createElement('label'),cb=document.createElement('input');cb.type='checkbox';cb.checked=items.indexOf(it[0])>-1;
+        cb.addEventListener('change',function(){
+          var cur=infoCfg(id),a=(cur.items||[]).filter(function(x){return x!==it[0];});
+          if(cb.checked){a.push(it[0]);}
+          cur.items=INFO_ITEMS.map(function(q){return q[0];}).filter(function(x){return a.indexOf(x)>-1;});
+          infoCfgSet(id,cur);infoApply(id);
+        });
+        l.appendChild(cb);l.appendChild(document.createTextNode(it[1]));chips.appendChild(l);
+      });
+      box.appendChild(chips);
+      box.appendChild(H.field('Items per page',H.sel([['1','1 (one at a time)'],['2','2'],['3','3'],['4','4']],String(c.per||1),function(v){var cur=infoCfg(id);cur.per=+v;infoCfgSet(id,cur);infoApply(id);})));
+      box.appendChild(delayRow(H,'Flip every',' sec',60,function(){var q=infoCfg(id);return typeof q.sec==='number'?q.sec:flipSec();},function(v){var cur=infoCfg(id);cur.sec=v;infoCfgSet(id,cur);}));
+      g.appendChild(box);
+    });
+  };
+
+  // ===== built-in keyboard =====
+  function kbCfg(){try{var s=JSON.parse(localStorage.getItem('chu.kb'));if(s&&typeof s.on==='boolean'){return s;}}catch(e){}return {on:true};}
+  var kb={open:false,zone:'',pkg:'',shift:false,sym:false},KBH=270;
+  var KBROWS={abc:['1234567890','qwertyuiop','asdfghjkl','\u21e7zxcvbnm\u232b'],sym:['1234567890','@#$%&*-+=','()[]{}<>/\\','!?:;\'"_.,']};
+  function kbTarget(){
+    var p='';try{p=A.embedFocus();}catch(e){}
+    var e=p?embFind(p):null;
+    if(!e||!e.active){e=null;emb.zones.forEach(function(z){if(z.active&&(!e||z.zone==='media')){e=z;}});}
+    return e;
+  }
+  function kbClose(){kb.open=false;var d=document.querySelector('.chuKb');if(d){d.style.display='none';}}
+  function kbSend(ch){
+    var t=kbTarget();if(t){kb.pkg=t.pkg;}
+    if(ch==='\u232b'){A.embedKey(kb.pkg,67);return;}
+    if(ch==='\u21b5'){A.embedKey(kb.pkg,66);return;}
+    var out=ch;if(kb.shift&&!kb.sym){out=ch.toUpperCase();kb.shift=false;kbRender();}
+    A.embedText(kb.pkg,out);
+  }
+  function kbKey(label,fn,flex){
+    var b=document.createElement('button');b.type='button';b.textContent=label;
+    b.style.cssText='flex:'+(flex||1)+';font-size:22px;border-radius:10px;border:1px solid var(--edge);background:var(--pan2);color:var(--text);cursor:pointer;min-width:0';
+    b.addEventListener('click',fn);return b;
+  }
+  function kbRender(){
+    var el=document.getElementById('w-'+kb.zone);if(!el){return;}
+    var d=el.querySelector('.chuKb');
+    if(!d){d=document.createElement('div');d.className='chuKb';d.style.cssText='position:absolute;left:0;right:0;bottom:0;padding:6px;display:flex;flex-direction:column;gap:6px;background:var(--panel);z-index:6;box-sizing:border-box';el.appendChild(d);}
+    d.style.height=KBH+'px';d.style.display=kb.open?'flex':'none';d.textContent='';
+    if(!kb.open){return;}
+    (kb.sym?KBROWS.sym:KBROWS.abc).forEach(function(r){
+      var row=document.createElement('div');row.style.cssText='display:flex;gap:6px;flex:1';
+      r.split('').forEach(function(ch){
+        if(ch==='\u21e7'){var sb=kbKey('\u21e7',function(){kb.shift=!kb.shift;kbRender();},1.4);if(kb.shift){sb.style.background='var(--amber)';sb.style.color='var(--on)';}row.appendChild(sb);}
+        else if(ch==='\u232b'){row.appendChild(kbKey('\u232b',function(){kbSend('\u232b');},1.4));}
+        else{row.appendChild(kbKey(kb.shift&&!kb.sym?ch.toUpperCase():ch,function(){kbSend(ch);}));}
+      });
+      d.appendChild(row);
+    });
+    var last=document.createElement('div');last.style.cssText='display:flex;gap:6px;flex:1';
+    last.appendChild(kbKey(kb.sym?'ABC':'123',function(){kb.sym=!kb.sym;kbRender();},1.4));
+    last.appendChild(kbKey(',',function(){kbSend(',');}));
+    last.appendChild(kbKey('space',function(){A.embedText(kb.pkg,' ');},4));
+    last.appendChild(kbKey('.',function(){kbSend('.');}));
+    last.appendChild(kbKey('\u21b5',function(){kbSend('\u21b5');},1.6));
+    last.appendChild(kbKey('\u2304',kbClose,1.2));
+    d.appendChild(last);
+  }
+  function toggleKb(){
+    if(!kbCfg().on){say('The built-in keyboard is switched off: Settings > Apps & taskbar');return;}
+    if(kb.open){kbClose();return;}
+    var e=kbTarget();if(!e){say('Open an app and touch its text box first');return;}
+    kb.open=true;kb.zone=e.zone;kb.pkg=e.pkg;kbRender();
+  }
+
+  // ===== leaving home: open an app (for example your home cameras) =====
+  function homeCfg(){var c={lat:0,lon:0,set:false,rad:150,pkg:'',zone:'media',mins:5,on:false};try{var s=JSON.parse(localStorage.getItem('chu.home'));if(s){for(var k in c){if(s[k]!==undefined){c[k]=s[k];}}}}catch(e){}return c;}
+  function homeSet(o){var c=homeCfg();for(var k in o){c[k]=o[k];}try{localStorage.setItem('chu.home',JSON.stringify(c));}catch(e){}}
+  function meters(a,b,c,d){var R=6371000,r=Math.PI/180,x=(c-a)*r,y=(d-b)*r,q=Math.sin(x/2)*Math.sin(x/2)+Math.cos(a*r)*Math.cos(c*r)*Math.sin(y/2)*Math.sin(y/2);return 2*R*Math.asin(Math.sqrt(q));}
+  var homeState='';
+  function leaveHome(c){
+    openApp(c.pkg,c.zone);say('Leaving home: showing '+labelOf(c.pkg));
+    if(c.mins>0){setTimeout(function(){var e=embFind(c.pkg);if(e&&e.active){hideApp(c.pkg);}},c.mins*60000);}
+  }
+  setInterval(function(){
+    var c=homeCfg();if(!c.on||!c.set||!c.pkg){homeState='';return;}
+    var p=(window.chuCtx&&window.chuCtx.place)?window.chuCtx.place():null;if(!p||typeof p.lat!=='number'){return;}
+    var d=meters(p.lat,p.lon,c.lat,c.lon);
+    if(!homeState){homeState=d<c.rad?'in':'out';return;}
+    if(homeState==='in'&&d>c.rad*1.3){homeState='out';leaveHome(c);}
+    else if(homeState==='out'&&d<c.rad){homeState='in';}
+  },3000);
+  window.chuUI.home=function(g,H){
+    var info=H.mk('div','hint','');
+    function show(){var c=homeCfg();info.textContent=c.set?('Home spot saved. App: '+(c.pkg?labelOf(c.pkg):'none chosen')+'.'):'No home spot saved yet.';}
+    g.appendChild(H.check('When I drive away from home, open an app',function(){return homeCfg().on;},function(v){homeSet({on:v});homeState='';}));
+    g.appendChild(info);
+    g.appendChild(H.btn('Set my current spot as home',function(){var p=(window.chuCtx&&window.chuCtx.place)?window.chuCtx.place():null;if(p&&typeof p.lat==='number'){homeSet({lat:p.lat,lon:p.lon,set:true});H.toast('Home spot saved');}else{H.toast('No GPS fix yet');}show();}));
+    g.appendChild(delayRow(H,'Counts as away after',' m',500,function(){return homeCfg().rad;},function(v){homeSet({rad:Math.max(30,v)});}));
+    g.appendChild(H.btn('Choose the app\u2026',function(){H.pick(function(a){homeSet({pkg:a.t});show();});}));
+    g.appendChild(H.field('Open it in',H.sel(ZONES2,homeCfg().zone,function(v){homeSet({zone:v});})));
+    g.appendChild(delayRow(H,'Show it for',' min',60,function(){return homeCfg().mins;},function(v){homeSet({mins:v});}));
+    g.appendChild(H.mk('div','hint','Handy for a home camera app, to check the garage door or the dogs after you leave. After the time is up CHU goes back to what was showing before. 0 minutes leaves it open.'));
+    show();
+  };
+
+  // ===== slope (inclinometer) =====
+  function tiltCfg(){var c={mount:'upright',ref:null};try{var s=JSON.parse(localStorage.getItem('chu.tilt'));if(s){c.mount=s.mount==='flat'?'flat':'upright';c.ref=s.ref||null;}}catch(e){}return c;}
+  function tiltSet(o){var c=tiltCfg();for(var k in o){c[k]=o[k];}try{localStorage.setItem('chu.tilt',JSON.stringify(c));}catch(e){}}
+  var tiltS=null;
+  function tiltRaw(){
+    var t=[0,0,0];try{t=A.tilt().split(',').map(Number);}catch(e){}
+    var x=t[0],y=t[1],z=t[2],c=tiltCfg(),d=180/Math.PI;
+    if(c.mount==='flat'){return [Math.atan2(y,z)*d,Math.atan2(x,z)*d];}
+    return [Math.atan2(z,-y)*d,Math.atan2(x,-y)*d];
+  }
+  setInterval(function(){var a=tiltRaw();if(isNaN(a[0])||isNaN(a[1])){return;}tiltS=tiltS?[tiltS[0]*0.8+a[0]*0.2,tiltS[1]*0.8+a[1]*0.2]:a;},250);
+  window.chuTiltCal=function(){if(tiltS){tiltSet({ref:tiltS.slice()});}};
+  window.chuTiltVal=function(k){
+    if(!tiltS){return '--';}
+    var ref=tiltCfg().ref||[0,0],v=tiltS[k==='pitch'?0:1]-ref[k==='pitch'?0:1];
+    return (v>=0?'+':'')+v.toFixed(1)+'\u00b0';
+  };
+  window.chuUI.extras2=function(g,H){
+    g.appendChild(H.field('Tablet is mounted',H.sel([['upright','Upright on the dash'],['flat','Flat, screen facing up']],tiltCfg().mount,function(v){tiltSet({mount:v,ref:null});})));
+    g.appendChild(H.btn('Calibrate slope (car on level ground)',function(){window.chuTiltCal();H.toast('Slope calibrated');}));
+    g.appendChild(H.mk('div','hint','Tick Slope in an Information window to see pitch (nose up is +) and roll. Calibrate once with the car parked on flat ground.'));
+    var ss=H.mk('a','b','Open Android sound settings');ss.href='intent:#Intent;action=android.settings.SOUND_SETTINGS;end';g.appendChild(ss);
+    g.appendChild(H.mk('div','hint','Separate app sound (under Sounds and vibration) can send one app, such as Waze, to Bluetooth headphones while everything else plays to the car. A wired FM transmitter or aux cable keeps the Bluetooth slot free for the headphones.'));
+  };
+
+  // ===== re-attach app windows after the screen wakes =====
+  document.addEventListener('visibilitychange',function(){if(document.visibilityState==='visible'){setTimeout(function(){try{A.embedRefresh();}catch(e){}},600);}});
+  window.addEventListener('focus',function(){setTimeout(function(){try{A.embedRefresh();}catch(e){}},600);});
 
   // ===== day and night =====
   function luxCfg(){var c={n:100,d:180,t:20};try{var s=JSON.parse(localStorage.getItem('chu.lux'));if(s){for(var k in c){if(typeof s[k]==='number'){c[k]=s[k];}}}}catch(e){}if(c.d<c.n){c.d=c.n;}return c;}
@@ -3649,6 +3939,240 @@ EXTRAS_JS = r'''(function(){
 
 SETTINGS_PATCH = ''
 
+GAMES_JS = r'''(function () {
+  var root = null, body = null, titleEl = null, backBtn = null, timers = [];
+  function h(tag, cls, txt) { var e = document.createElement(tag); if (cls) { e.className = cls; } if (txt != null) { e.textContent = txt; } return e; }
+  function btn(txt, fn, cls) { var b = h('button', 'cg-b' + (cls ? ' ' + cls : ''), txt); b.type = 'button'; b.addEventListener('click', fn); return b; }
+  function rnd(n) { return Math.floor(Math.random() * n); }
+  function pick(a) { return a[rnd(a.length)]; }
+  function shuffle(a) { a = a.slice(); for (var i = a.length - 1; i > 0; i--) { var j = rnd(i + 1), t = a[i]; a[i] = a[j]; a[j] = t; } return a; }
+  function clearTimers() { timers.forEach(function (t) { clearInterval(t); }); timers = []; }
+
+  var CSS = [
+    '#chuGames{position:fixed;z-index:15;top:10px;bottom:10px;left:10px;right:90px;background:var(--panel);color:var(--text);border:1px solid var(--bc);border-radius:16px;display:none;flex-direction:column;font-family:var(--ff);-webkit-user-select:none;user-select:none}',
+    '#chuGames .cg-top{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--edge)}',
+    '#chuGames .cg-top b{flex:1;font-size:24px;letter-spacing:.08em}',
+    '#chuGames .cg-body{flex:1;overflow:auto;padding:14px;display:flex;flex-direction:column;gap:14px}',
+    '.cg-b{font:inherit;font-size:20px;min-height:56px;padding:0 16px;color:var(--text);background:var(--pan2);border:1px solid var(--edge);border-radius:14px;cursor:pointer}',
+    '.cg-b.on{background:var(--amber);color:var(--on);border-color:var(--amber)}',
+    '.cg-b.a{background:#2b6cb0;color:#fff;border-color:#2b6cb0}.cg-b.b2{background:#b83280;color:#fff;border-color:#b83280}',
+    '.cg-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:10px}',
+    '.cg-big{font-size:34px;font-weight:700;text-align:center;line-height:1.3;padding:10px}',
+    '.cg-huge{font-size:96px;font-weight:700;text-align:center;line-height:1;color:var(--amber)}',
+    '.cg-dim{color:var(--dim);font-size:17px;text-align:center}',
+    '.cg-row{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:center}',
+    '.cg-opt{text-align:left}'
+  ].join('');
+
+  var GAMES = {};
+  var LIST = [['ispy', 'I Spy'], ['plates', 'Number plates'], ['buggy', 'Punch buggy'], ['alpha', 'Alphabet'], ['bingo', 'Road trip bingo'], ['trivia', 'Trivia'], ['wyr', 'Would you rather'], ['cats', 'Categories'], ['twenty', 'Twenty questions'], ['starters', 'Conversation starters'], ['story', 'Story chain']];
+
+  // ---------- a simple deck of prompts ----------
+  function deck(c, items, hint) {
+    var order = shuffle(items), i = 0, big = h('div', 'cg-big');
+    function show() { big.textContent = order[i % order.length]; }
+    c.appendChild(big); c.appendChild(h('div', 'cg-dim', hint || ''));
+    var row = h('div', 'cg-row');
+    row.appendChild(btn('Back', function () { i = (i + order.length - 1) % order.length; show(); }));
+    row.appendChild(btn('Next', function () { i++; show(); }, 'on'));
+    row.appendChild(btn('Shuffle', function () { order = shuffle(items); i = 0; show(); }));
+    c.appendChild(row); show();
+  }
+
+  // ---------- I Spy ----------
+  GAMES.ispy = function (c) {
+    var LET = 'ABCDEFGHIJKLMNOPRSTUVW'.split(''), COL = ['red', 'blue', 'green', 'white', 'black', 'yellow', 'orange', 'silver', 'brown', 'purple', 'pink', 'grey'];
+    var mode = 'letter', val = pick(LET), big = h('div', 'cg-big'), grid = h('div', 'cg-grid');
+    function show() { big.textContent = mode === 'letter' ? 'I spy with my little eye, something beginning with \u201c' + val + '\u201d' : 'I spy with my little eye, something that is ' + val.toUpperCase(); }
+    c.appendChild(big);
+    c.appendChild(h('div', 'cg-dim', 'The spotter picks something they can see. Everyone else guesses. Tap a new round when someone gets it.'));
+    var row = h('div', 'cg-row');
+    row.appendChild(btn('New letter', function () { mode = 'letter'; val = pick(LET); show(); }, 'on'));
+    row.appendChild(btn('Colour round', function () { mode = 'colour'; val = pick(COL); show(); }));
+    c.appendChild(row);
+    c.appendChild(h('div', 'cg-dim', 'Or choose the letter yourself:'));
+    LET.forEach(function (l) { grid.appendChild(btn(l, function () { mode = 'letter'; val = l; show(); })); });
+    c.appendChild(grid); show();
+  };
+
+  // ---------- Number plates ----------
+  GAMES.plates = function (c) {
+    var P = ['VIC', 'NSW', 'QLD', 'SA', 'WA', 'TAS', 'NT', 'ACT', 'Personalised plate', 'Diplomatic or special plate'], seen = {}, info = h('div', 'cg-big'), grid = h('div', 'cg-grid');
+    function upd() { var n = Object.keys(seen).length; info.textContent = n + ' of ' + P.length + ' spotted' + (n === P.length ? ' \u2014 all of them!' : ''); }
+    P.forEach(function (p) { var b = btn(p, function () { if (seen[p]) { delete seen[p]; b.classList.remove('on'); } else { seen[p] = 1; b.classList.add('on'); } upd(); }); grid.appendChild(b); });
+    c.appendChild(info); c.appendChild(h('div', 'cg-dim', 'Tap a plate when someone spots it. Tap again to undo.')); c.appendChild(grid);
+    c.appendChild(btn('Start again', function () { seen = {}; Array.prototype.forEach.call(grid.children, function (b) { b.classList.remove('on'); }); upd(); })); upd();
+  };
+
+  // ---------- Punch buggy ----------
+  GAMES.buggy = function (c) {
+    var players = [{ n: 'Player 1', s: 0 }, { n: 'Player 2', s: 0 }], target = 'a VW Beetle', box = h('div', 'cg-grid'), t = h('div', 'cg-big');
+    var T = ['a VW Beetle', 'a yellow car', 'a red car', 'a motorbike', 'a caravan', 'a convertible', 'a police car', 'a truck'];
+    function render() {
+      t.textContent = 'Spot ' + target + '!'; box.textContent = '';
+      players.forEach(function (p) {
+        var d = h('div', 'cg-row'); d.style.flexDirection = 'column';
+        d.appendChild(h('div', null, p.n)); d.appendChild(h('div', 'cg-huge', String(p.s)));
+        var r = h('div', 'cg-row'); r.appendChild(btn('+1', function () { p.s++; render(); }, 'on')); r.appendChild(btn('\u22121', function () { if (p.s > 0) { p.s--; } render(); }));
+        d.appendChild(r); box.appendChild(d);
+      });
+    }
+    c.appendChild(t); c.appendChild(box);
+    var row = h('div', 'cg-row');
+    row.appendChild(btn('Change what to spot', function () { target = pick(T); render(); }));
+    row.appendChild(btn('Add player', function () { if (players.length < 4) { players.push({ n: 'Player ' + (players.length + 1), s: 0 }); render(); } }));
+    row.appendChild(btn('Reset scores', function () { players.forEach(function (p) { p.s = 0; }); render(); }));
+    c.appendChild(row); render();
+  };
+
+  // ---------- Alphabet ----------
+  GAMES.alpha = function (c) {
+    var team = 'a', found = {}, grid = h('div', 'cg-grid'), info = h('div', 'cg-big'), btns = {};
+    function upd() { var a = 0, b = 0; Object.keys(found).forEach(function (k) { if (found[k] === 'a') { a++; } else { b++; } }); info.textContent = 'Blue ' + a + '   \u00b7   Pink ' + b + '   \u00b7   ' + (26 - a - b) + ' to go'; }
+    c.appendChild(info);
+    var row = h('div', 'cg-row');
+    var ba = btn('Blue team', function () { team = 'a'; ba.classList.add('on'); bb.classList.remove('on'); }, 'on'), bb = btn('Pink team', function () { team = 'b'; bb.classList.add('on'); ba.classList.remove('on'); });
+    row.appendChild(ba); row.appendChild(bb); c.appendChild(row);
+    c.appendChild(h('div', 'cg-dim', 'Find the letters A to Z on signs and plates, in order or any order. Tap a letter when your team finds it.'));
+    'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('').forEach(function (l) {
+      var b = btn(l, function () { if (found[l]) { delete found[l]; b.classList.remove('a', 'b2'); } else { found[l] = team; b.classList.add(team === 'a' ? 'a' : 'b2'); } upd(); });
+      btns[l] = b; grid.appendChild(b);
+    });
+    c.appendChild(grid);
+    c.appendChild(btn('Start again', function () { found = {}; Object.keys(btns).forEach(function (k) { btns[k].classList.remove('a', 'b2'); }); upd(); })); upd();
+  };
+
+  // ---------- Bingo ----------
+  GAMES.bingo = function (c) {
+    var ITEMS = ['Kangaroo sign', 'Wind turbine', 'Roadworks', 'Caravan', 'Cattle or sheep', 'Petrol station', 'Bridge', 'Train', 'Level crossing', 'Speed camera sign', 'Motorbike', 'Police car', 'Ambulance', 'School zone', 'Roundabout', 'Windmill', 'Horse', 'Tractor', 'Road train or big truck', 'Yellow car', 'Pink or purple car', 'Dog in a car', 'Bakery', 'Water tower', 'Hot air balloon', 'Boat on a trailer', 'Rainbow', 'Big sculpture', 'Fruit stall', 'Emu sign', 'Church', 'Silo', 'Tunnel', 'Food truck'];
+    var N = 4, card = [], marked = {}, grid = h('div', 'cg-grid'), info = h('div', 'cg-big');
+    grid.style.gridTemplateColumns = 'repeat(' + N + ',1fr)';
+    function check() {
+      var i, j, win = false;
+      for (i = 0; i < N; i++) { var r = true, cc = true; for (j = 0; j < N; j++) { if (!marked[i * N + j]) { r = false; } if (!marked[j * N + i]) { cc = false; } } if (r || cc) { win = true; } }
+      var d1 = true, d2 = true; for (i = 0; i < N; i++) { if (!marked[i * N + i]) { d1 = false; } if (!marked[i * N + (N - 1 - i)]) { d2 = false; } }
+      info.textContent = (win || d1 || d2) ? 'BINGO!' : 'Tap what you spot. Complete a row, column or diagonal.';
+    }
+    function make() {
+      card = shuffle(ITEMS).slice(0, N * N); marked = {}; grid.textContent = '';
+      card.forEach(function (t, k) { var b = btn(t, function () { if (marked[k]) { delete marked[k]; b.classList.remove('on'); } else { marked[k] = 1; b.classList.add('on'); } check(); }); b.style.minHeight = '90px'; b.style.fontSize = '18px'; grid.appendChild(b); });
+      check();
+    }
+    c.appendChild(info); c.appendChild(grid); c.appendChild(btn('New card', make, 'on')); make();
+  };
+
+  // ---------- Trivia ----------
+  var QS = [
+    ['General', 'How many days are in a leap year?', ['364', '365', '366', '367'], 2], ['General', 'What colour do you get by mixing blue and yellow?', ['Green', 'Purple', 'Orange', 'Brown'], 0],
+    ['General', 'How many sides does a hexagon have?', ['5', '6', '7', '8'], 1], ['General', 'Which is the largest ocean on Earth?', ['Atlantic', 'Indian', 'Arctic', 'Pacific'], 3],
+    ['General', 'What is the freezing point of water in Celsius?', ['0', '10', '32', '100'], 0], ['General', 'How many minutes are in two hours?', ['100', '120', '140', '160'], 1],
+    ['General', 'Which planet is known as the Red Planet?', ['Venus', 'Mars', 'Jupiter', 'Mercury'], 1], ['General', 'What is the capital of France?', ['Lyon', 'Nice', 'Paris', 'Marseille'], 2],
+    ['Australia', 'What is the capital city of Australia?', ['Sydney', 'Melbourne', 'Canberra', 'Perth'], 2], ['Australia', 'Which animal appears on the Australian coat of arms with the emu?', ['Koala', 'Kangaroo', 'Wombat', 'Dingo'], 1],
+    ['Australia', 'What is the large red rock in the Northern Territory called?', ['Uluru', 'Mount Olga', 'Kings Canyon', 'The Bungle Bungles'], 0], ['Australia', 'Which state is known as the Sunshine State?', ['Victoria', 'Queensland', 'Western Australia', 'Tasmania'], 1],
+    ['Australia', 'What is the longest river system in Australia?', ['Murray-Darling', 'Yarra', 'Swan', 'Hawkesbury'], 0], ['Australia', 'Which city hosted the 2000 Summer Olympics?', ['Melbourne', 'Brisbane', 'Sydney', 'Adelaide'], 2],
+    ['Australia', 'What is Australia\u2019s largest island state?', ['Tasmania', 'Queensland', 'Victoria', 'South Australia'], 0], ['Australia', 'What sweet spread is a famous Australian yeast product?', ['Vegemite', 'Marmite', 'Nutella', 'Jam'], 0],
+    ['Animals', 'What is a baby kangaroo called?', ['Cub', 'Joey', 'Pup', 'Kit'], 1], ['Animals', 'Which is the fastest land animal?', ['Lion', 'Horse', 'Cheetah', 'Greyhound'], 2],
+    ['Animals', 'How many legs does a spider have?', ['6', '8', '10', '12'], 1], ['Animals', 'What do koalas mostly eat?', ['Eucalyptus leaves', 'Grass', 'Bamboo', 'Fruit'], 0],
+    ['Animals', 'Which bird cannot fly and lives in Australia?', ['Magpie', 'Emu', 'Galah', 'Kookaburra'], 1], ['Animals', 'What is the largest animal on Earth?', ['African elephant', 'Blue whale', 'Giraffe', 'Great white shark'], 1],
+    ['Animals', 'Which animal is known for its black and white stripes?', ['Zebra', 'Tiger', 'Skunk', 'Panda'], 0], ['Animals', 'What is a group of lions called?', ['Pack', 'Herd', 'Pride', 'Flock'], 2],
+    ['Science', 'What gas do plants take in from the air?', ['Oxygen', 'Nitrogen', 'Carbon dioxide', 'Helium'], 2], ['Science', 'What is the closest star to Earth?', ['Sirius', 'The Sun', 'Polaris', 'Betelgeuse'], 1],
+    ['Science', 'How many planets are in our solar system?', ['7', '8', '9', '10'], 1], ['Science', 'What do bees collect from flowers to make honey?', ['Pollen', 'Nectar', 'Sap', 'Seeds'], 1],
+    ['Science', 'What is H2O more commonly known as?', ['Salt', 'Water', 'Oxygen', 'Hydrogen'], 1], ['Science', 'Which force keeps us on the ground?', ['Magnetism', 'Friction', 'Gravity', 'Wind'], 2],
+    ['Science', 'What is the hardest natural substance?', ['Gold', 'Iron', 'Diamond', 'Quartz'], 2], ['Science', 'How many bones does an adult human have?', ['106', '206', '306', '406'], 1],
+    ['Movies and TV', 'Which movie features a clownfish named Nemo?', ['Finding Nemo', 'Shark Tale', 'Moana', 'Luca'], 0], ['Movies and TV', 'What is the name of the toy cowboy in Toy Story?', ['Buzz', 'Woody', 'Rex', 'Slinky'], 1],
+    ['Movies and TV', 'Which family lives in Bikini Bottom? (SpongeBob\u2019s home)', ['A pineapple', 'A shell', 'A boat', 'A rock'], 0], ['Movies and TV', 'In Frozen, what is the snowman called?', ['Olaf', 'Sven', 'Kristoff', 'Hans'], 0],
+    ['Movies and TV', 'Which Australian cartoon dog has a sister called Bingo?', ['Bluey', 'Scooby', 'Odie', 'Snoopy'], 0], ['Movies and TV', 'Who is the green ogre in a famous movie series?', ['Shrek', 'Gru', 'Hulk', 'Grinch'], 0],
+    ['Movies and TV', 'Which wizard school does Harry Potter attend?', ['Hogwarts', 'Durmstrang', 'Beauxbatons', 'Ilvermorny'], 0], ['Movies and TV', 'What do the Minions love to eat?', ['Bananas', 'Pizza', 'Apples', 'Cake'], 0],
+    ['Music', 'How many strings does a standard guitar have?', ['4', '5', '6', '8'], 2], ['Music', 'Which band sang \u201cBohemian Rhapsody\u201d?', ['The Beatles', 'Queen', 'ABBA', 'Led Zeppelin'], 1],
+    ['Music', 'Which Australian band sang \u201cBack in Black\u201d?', ['INXS', 'AC/DC', 'Men at Work', 'Cold Chisel'], 1], ['Music', 'What is the highest singing voice for men called?', ['Bass', 'Tenor', 'Baritone', 'Alto'], 1],
+    ['Music', 'Which instrument has black and white keys?', ['Piano', 'Drum', 'Flute', 'Violin'], 0], ['Music', 'Which group sang \u201cDancing Queen\u201d?', ['ABBA', 'The Bee Gees', 'Fleetwood Mac', 'Wham!'], 0],
+    ['Music', 'Which Australian singer is known for the song \u201cChandelier\u201d?', ['Sia', 'Kylie Minogue', 'Delta Goodrem', 'Tones and I'], 0], ['Music', 'What do you call a song with no words?', ['Instrumental', 'Chorus', 'Ballad', 'Anthem'], 0],
+    ['Kids', 'What do caterpillars turn into?', ['Moths or butterflies', 'Bees', 'Beetles', 'Dragonflies'], 0], ['Kids', 'How many colours are in a rainbow?', ['5', '6', '7', '8'], 2],
+    ['Kids', 'What is the opposite of hot?', ['Warm', 'Cold', 'Wet', 'Dry'], 1], ['Kids', 'Which fruit is yellow and curved?', ['Banana', 'Apple', 'Grape', 'Plum'], 0],
+    ['Kids', 'What do cows drink?', ['Water', 'Milk', 'Juice', 'Tea'], 0], ['Kids', 'What shape is a football pitch usually?', ['Circle', 'Rectangle', 'Triangle', 'Oval'], 1],
+    ['Kids', 'Which animal says \u201cquack\u201d?', ['Duck', 'Frog', 'Goat', 'Owl'], 0], ['Kids', 'How many wheels does a bicycle have?', ['1', '2', '3', '4'], 1]
+  ];
+  GAMES.trivia = function (c) {
+    var cats = ['All'], cur = null, score = 0, total = 0, box = h('div', 'cg-body'), selRow = h('div', 'cg-row'), pool = [], idx = 0;
+    QS.forEach(function (q) { if (cats.indexOf(q[0]) < 0) { cats.push(q[0]); } });
+    var cat = 'All', info = h('div', 'cg-dim'), qEl = h('div', 'cg-big'), ans = h('div', 'cg-grid');
+    box.style.padding = '0'; ans.style.gridTemplateColumns = '1fr 1fr';
+    function load() { pool = shuffle(QS.filter(function (q) { return cat === 'All' || q[0] === cat; })); idx = 0; score = 0; total = 0; next(); }
+    function next() {
+      cur = pool[idx % pool.length]; idx++; qEl.textContent = cur[1]; ans.textContent = '';
+      info.textContent = cat + '  \u00b7  score ' + score + ' / ' + total;
+      cur[2].forEach(function (a, k) {
+        var b = btn(a, function () {
+          total++; if (k === cur[3]) { score++; b.classList.add('on'); qEl.textContent = 'Correct!'; } else { qEl.textContent = 'Not quite. The answer is ' + cur[2][cur[3]] + '.'; }
+          Array.prototype.forEach.call(ans.children, function (x) { x.disabled = true; });
+          info.textContent = cat + '  \u00b7  score ' + score + ' / ' + total;
+          var n = btn('Next question', next, 'on'); ans.appendChild(n);
+        }, 'cg-opt'); ans.appendChild(b);
+      });
+    }
+    cats.forEach(function (k) { selRow.appendChild(btn(k, function () { cat = k; Array.prototype.forEach.call(selRow.children, function (x) { x.classList.remove('on'); }); this.classList.add('on'); load(); }, k === 'All' ? 'on' : '')); });
+    c.appendChild(selRow); c.appendChild(info); c.appendChild(qEl); c.appendChild(ans); load();
+  };
+
+  // ---------- Prompt decks ----------
+  GAMES.wyr = function (c) {
+    deck(c, ['Would you rather always be 10 minutes late or always be 20 minutes early?', 'Would you rather have a pet dinosaur or a pet dragon?', 'Would you rather be able to fly or be invisible?', 'Would you rather only eat pizza or only eat tacos for a year?', 'Would you rather live at the beach or in the mountains?', 'Would you rather talk to animals or speak every language?', 'Would you rather have a rewind button or a pause button for your life?', 'Would you rather ride a giant rabbit or a tiny elephant?', 'Would you rather never use a phone again or never watch TV again?', 'Would you rather explore space or the deep ocean?', 'Would you rather have super speed or super strength?', 'Would you rather always have to hop or always have to skip?', 'Would you rather have a rainy holiday with great food or a sunny one with bad food?', 'Would you rather be a famous singer or a famous footballer?', 'Would you rather have no homework forever or no chores forever?', 'Would you rather swim with sharks or climb a volcano?', 'Would you rather have a treehouse or a houseboat?', 'Would you rather eat a bug or a spoonful of mustard?', 'Would you rather be the smallest in a giant world or the biggest in a tiny world?', 'Would you rather have a robot helper or a magic carpet?', 'Would you rather never be hungry or never be tired?', 'Would you rather meet a mermaid or a unicorn?'], 'Everyone picks one and says why.');
+  };
+  GAMES.starters = function (c) {
+    deck(c, ['What is the best meal you have ever had?', 'If you could visit anywhere tomorrow, where would you go?', 'What is your favourite family memory?', 'What is something you are looking forward to?', 'What would you do with a free day and no plans?', 'Which three things would you take to a desert island?', 'What is the funniest thing you have seen this year?', 'Who is someone you admire and why?', 'What skill would you love to learn?', 'What is your favourite thing about where you live?', 'If you could have dinner with anyone, who would it be?', 'What was your favourite toy as a child?', 'What is the nicest thing someone has done for you?', 'If you won the lottery, what is the first thing you would do?', 'What is your favourite song to sing along to?', 'What is the best trip you have ever taken?', 'If you could be any animal for a day, which one?', 'What job would you do if money did not matter?'], 'Take turns to answer.');
+  };
+  GAMES.story = function (c) {
+    deck(c, ['Once upon a time, a kangaroo found a map in the car park\u2026', 'One morning, the road ahead turned into a river of jelly\u2026', 'The radio suddenly started talking to us\u2026', 'At the next servo, a very small dragon asked for a lift\u2026', 'Nobody knew why the caravan in front was glowing\u2026', 'We rounded the bend and saw a castle made of pies\u2026', 'The sat nav said, \u201cTurn left into the sky\u201d\u2026', 'A koala in a hard hat waved us down\u2026'], 'Each person adds one sentence. Try \u201cFortunately\u2026\u201d then \u201cUnfortunately\u2026\u201d to keep it going.');
+  };
+  GAMES.cats = function (c) {
+    var CAT = ['Animals', 'Foods', 'Countries', 'Things in a kitchen', 'Boys\u2019 names', 'Girls\u2019 names', 'Movies', 'Sports', 'Things at the beach', 'Jobs', 'Fruits and vegetables', 'Cities', 'Things with wheels', 'Musical instruments', 'Colours', 'Things you wear'];
+    var big = h('div', 'cg-big'), clock = h('div', 'cg-huge', '30'), left = 30;
+    function newRound() { clearTimers(); left = 30; clock.textContent = '30'; big.textContent = pick(CAT) + ' that start with \u201c' + pick('ABCDEFGHIJKLMNOPRSTUVW'.split('')) + '\u201d'; }
+    c.appendChild(big); c.appendChild(clock); c.appendChild(h('div', 'cg-dim', 'Name as many as you can before the timer runs out.'));
+    var row = h('div', 'cg-row');
+    row.appendChild(btn('New round', newRound, 'on'));
+    row.appendChild(btn('Start 30 seconds', function () { clearTimers(); left = 30; clock.textContent = '30'; timers.push(setInterval(function () { left--; clock.textContent = String(Math.max(left, 0)); if (left <= 0) { clearTimers(); big.textContent = 'Time\u2019s up!'; } }, 1000)); }));
+    c.appendChild(row); newRound();
+  };
+  GAMES.twenty = function (c) {
+    var W = ['Kangaroo', 'Pizza', 'Bicycle', 'Moon', 'Teapot', 'Guitar', 'Beach', 'Rainbow', 'Dinosaur', 'Pirate', 'Sandwich', 'Helicopter', 'Penguin', 'Umbrella', 'Castle', 'Volcano', 'Football', 'Snowman', 'Robot', 'Banana', 'Lighthouse', 'Dragon', 'Spider', 'Campfire', 'Train', 'Elephant', 'Birthday cake', 'Surfboard', 'Telescope', 'Koala'];
+    var word = pick(W), shown = false, n = 0, w = h('div', 'cg-big'), cnt = h('div', 'cg-huge');
+    function upd() { w.textContent = shown ? word : 'Tap \u201cReveal\u201d to see the secret word (answerer only)'; cnt.textContent = n + ' / 20'; }
+    c.appendChild(w); c.appendChild(cnt); c.appendChild(h('div', 'cg-dim', 'One person thinks of the word. Everyone else asks yes or no questions, up to twenty, then guesses.'));
+    var row = h('div', 'cg-row');
+    row.appendChild(btn('Reveal / hide word', function () { shown = !shown; upd(); }));
+    row.appendChild(btn('Question asked +1', function () { if (n < 20) { n++; } upd(); }, 'on'));
+    row.appendChild(btn('New word', function () { word = pick(W); shown = false; n = 0; upd(); }));
+    c.appendChild(row); upd();
+  };
+
+  // ---------- overlay ----------
+  function menu() {
+    clearTimers(); body.textContent = ''; titleEl.textContent = 'GAMES'; backBtn.style.display = 'none';
+    body.appendChild(h('div', 'cg-dim', 'Made for passengers. Pick a game.'));
+    var g = h('div', 'cg-grid');
+    LIST.forEach(function (it) { g.appendChild(btn(it[1], function () { start(it[0], it[1]); })); });
+    body.appendChild(g);
+  }
+  function start(id, name) { clearTimers(); body.textContent = ''; titleEl.textContent = name.toUpperCase(); backBtn.style.display = ''; GAMES[id](body); }
+  function build() {
+    var st = document.createElement('style'); st.textContent = CSS; document.head.appendChild(st);
+    root = h('div'); root.id = 'chuGames';
+    var top = h('div', 'cg-top'); backBtn = btn('\u2039 Games', menu); titleEl = h('b', null, 'GAMES');
+    top.appendChild(backBtn); top.appendChild(titleEl); top.appendChild(btn('Close', close));
+    body = h('div', 'cg-body'); root.appendChild(top); root.appendChild(body); document.body.appendChild(root);
+  }
+  function place() {
+    var s = document.getElementById('strip'), r = s ? s.getBoundingClientRect() : null, w = window.innerWidth || 1920;
+    if (r && r.width > 0 && r.left > w / 2) { root.style.left = '10px'; root.style.right = (w - r.left + 10) + 'px'; }
+    else if (r && r.width > 0) { root.style.right = '10px'; root.style.left = (r.right + 10) + 'px'; }
+  }
+  function open() { if (!root) { build(); } place(); menu(); root.style.display = 'flex'; window.chuGamesOpen = true; }
+  function close() { clearTimers(); if (root) { root.style.display = 'none'; } window.chuGamesOpen = false; }
+  window.chuGames = { open: open, close: close, games: GAMES, count: LIST.length };
+})();
+'''
+
 KEYSTORE_B64 = '''MIIKZgIBAzCCChAGCSqGSIb3DQEHAaCCCgEEggn9MIIJ+TCCBcAGCSqGSIb3DQEHAaCCBbEEggWt\
 MIIFqTCCBaUGCyqGSIb3DQEMCgECoIIFQDCCBTwwZgYJKoZIhvcNAQUNMFkwOAYJKoZIhvcNAQUM\
 MCsEFKqoZxRlhxJ0u3l0WbBZjFdI/k+RAgInEAIBIDAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQB\
@@ -3713,7 +4237,7 @@ def patch_html(src, old, new):
 
 with open("index.html", encoding="utf-8") as f:
     html = f.read()
-html = patch_html(html, "var VER='Alpha 3.1'", "var VER='Alpha 4.1'")
+html = patch_html(html, "var VER='Alpha 3.1'", "var VER='Alpha 4.2'")
 BASIC_NEW = r"""g=grp(body,'LAYOUT',['layout']);secSelects(g);
       if(window.chuUI&&window.chuUI.apps){
         var HB={btn:btn,mk:mk,sel:sel,field:field,check:check,toast:toast,slider:slider,pick:pickApp};
@@ -3737,15 +4261,16 @@ NEW_REGION = r"""{D}
         g=grp(body,'MEDIA BUTTONS');window.chuUI.mediaTabs(g,HB);
         g=grp(body,'RADIO STATIONS');window.chuUI.radio(g,HB);
         g=grp(body,'PARKING & SAFETY');window.chuUI.parking(g,HB);
+        g=grp(body,'LEAVING HOME');window.chuUI.home(g,HB);
         g=grp(body,'START-UP');window.chuUI.startup(g,HB);
         if(adv){
-          g=grp(body,'EXTRAS');
+          g=grp(body,'EXTRAS');window.chuUI.extras2(g,HB);
           g.appendChild(check('Follow GPS for place name, weather and map',function(){return SET.follow;},function(v){SET.follow=v;}));
           g.appendChild(check('Keep the screen on while the dashboard is open',function(){return SET.awake;},function(v){SET.awake=v;if(v)keepAwake();else if(wl){try{wl.release();}catch(e){}}}));
           g.appendChild(check('Lock Settings while the car is moving',function(){return SET.lockon;},function(v){SET.lockon=v;}));
           g.appendChild(slider('Lock above (0 = never)',0,60,'km/h',function(){return SET.lockspd;},function(v){SET.lockspd=v;},10));
           g.appendChild(btn('Reset trip distance',function(){S.trip=0;if(window.chuTripReset)window.chuTripReset();renderInfo();toast('Trip reset');}));
-          g=grp(body,'INFO PAGES',['sp']);pageEditor(g);
+          g=grp(body,'INFORMATION WINDOWS');window.chuUI.infoWin(g,HB);
 {BACKUP}          g=grp(body,'LOGS & DIAGNOSTICS');window.chuUI.logs(g,HB);
         }
       }
@@ -3770,9 +4295,9 @@ EXTRA_PATCHES = [
     (r"""if(it.a==='win')row.appendChild(sel([['M','Main area (map moves left)'],['R','Right side'],['L','Left side'],['F','Floating']],it.pos||'M',function(v){it.pos=v;saveS();}));""", r""""""),
     (r"""'Open app in a window'""", r"""'Open app in its window'"""),
     (r""",{id:'full',n:'Full',a:'full',v:'',ic:'full'}""", r""""""),
-    (r"""m3:false,""", r"""m3:false,m4:false,m5:false,m6:false,m7:false,"""),
+    (r"""m3:false,""", r"""m3:false,m4:false,m5:false,m6:false,m7:false,m8:false,"""),
     (r"""if(!SET.tbi.some(function(x){return x.a==='settings';}))SET.tbi.push(""",
-     r"""if(!SET.m7){SET.m7=true;SET.mb=[{k:'app',n:'Spotify',v:'com.spotify.music',ic:'music'},{k:'radio',n:'Radio',v:'',ic:'radio'}];}if(!SET.m6){SET.m6=true;SET.mb=[{k:'spotify',n:'App',v:'',ic:'music'},{k:'radio',n:'Radio',v:'',ic:'radio'},{k:'now',n:'Now playing',v:'',ic:'music'}];}if(!SET.m5){SET.m5=true;if(SET.th>=28)SET.th=20;}if(!SET.m4){SET.m4=true;SET.tbi=SET.tbi.filter(function(x){return x.a!=='full';});}SET.tbi.forEach(function(x){if(x.a==='open'&&/^[A-Za-z][\w]*(\.[A-Za-z][\w]*)+$/.test(x.v||''))x.a='win';});if(!SET.tbi.some(function(x){return x.a==='settings';}))SET.tbi.push("""),
+     r"""if(!SET.m8){SET.m8=true;var si=SET.tbi.findIndex(function(x){return x.a==='settings';});if(si<0){si=SET.tbi.length;}[{id:'kb',n:'Keyboard',a:'kb',v:'',ic:'kb'},{id:'games',n:'Games',a:'games',v:'',ic:'games'}].forEach(function(nw){if(!SET.tbi.some(function(x){return x.a===nw.a;})){SET.tbi.splice(si,0,nw);si++;}});}if(!SET.m7){SET.m7=true;SET.mb=[{k:'app',n:'Spotify',v:'com.spotify.music',ic:'music'},{k:'radio',n:'Radio',v:'',ic:'radio'}];}if(!SET.m6){SET.m6=true;SET.mb=[{k:'spotify',n:'App',v:'',ic:'music'},{k:'radio',n:'Radio',v:'',ic:'radio'},{k:'now',n:'Now playing',v:'',ic:'music'}];}if(!SET.m5){SET.m5=true;if(SET.th>=28)SET.th=20;}if(!SET.m4){SET.m4=true;SET.tbi=SET.tbi.filter(function(x){return x.a!=='full';});}SET.tbi.forEach(function(x){if(x.a==='open'&&/^[A-Za-z][\w]*(\.[A-Za-z][\w]*)+$/.test(x.v||''))x.a='win';});if(!SET.tbi.some(function(x){return x.a==='settings';}))SET.tbi.push("""),
     (r"""if(SET.asrc==='light'&&APP)g.appendChild(slider('Night when darker than',1,200,' lux',function(){return SET.lux;},function(v){SET.lux=v;},20));""",
      r"""if(window.chuUI&&window.chuUI.luxBasic){var H0={mk:mk,look:applyLook};if(SET.asrc==='light'&&APP)window.chuUI.luxBasic(g,H0);if(SET.asrc==='sun')window.chuUI.sunBasic(g,H0);}"""),
     (r"""return n<a||n>=b;""", r"""var D=window.chuSunDelay?window.chuSunDelay():0;return n<a+D||n>=b+D;"""),
@@ -3792,8 +4317,11 @@ EXTRA_PATCHES = [
     (r"""net:'Connection'};""", r"""net:'Connection',triptime:'Trip time',avgspeed:'Average speed',maxspeed:'Top speed'};"""),
     (r"""else if(id==='net'){""", r"""else if(id==='triptime'){c.appendChild(dv('v',window.chuTripVal?window.chuTripVal('time'):'--'));c.appendChild(dv('l2','trip time'));}else if(id==='avgspeed'){c.appendChild(dv('v',window.chuTripVal?window.chuTripVal('avg'):'--'));c.appendChild(dv('l2','avg km/h'));}else if(id==='maxspeed'){c.appendChild(dv('v',window.chuTripVal?window.chuTripVal('max'):'--'));c.appendChild(dv('l2','top km/h'));}else if(id==='net'){"""),
     (r"""if(SET.lockon&&S.speed!=null""", r"""if(SET.lockon&&SET.lockspd>0&&S.speed!=null"""),
+    (r"""},ICN=Object.keys(ICONS);""", r""",kb:'<rect x="5" y="14" width="38" height="22" rx="3"/><path d="M11 21h2M17 21h2M23 21h2M29 21h2M35 21h2M11 28h2M35 28h2M17 29h14"/>',games:'<rect x="6" y="14" width="36" height="20" rx="8"/><path d="M16 20v8M12 24h8"/><circle cx="31" cy="21" r="2"/><circle cx="36" cy="27" r="2"/>'},ICN=Object.keys(ICONS);"""),
+    (r"""maxspeed:'Top speed'};""", r"""maxspeed:'Top speed',slope:'Slope (pitch and roll)'};"""),
+    (r"""else if(id==='triptime'){""", r"""else if(id==='slope'){c.appendChild(dv('v',window.chuTiltVal?window.chuTiltVal('pitch'):'--'));c.appendChild(dv('l2','pitch \u00b7 roll '+(window.chuTiltVal?window.chuTiltVal('roll'):'--')));}else if(id==='triptime'){"""),
     (r"""lay.forEach(function(id,n){g.appendChild(slider('Border, section '+(n+1),0,10,'px',function(){return SET.bw[n];},function(v){SET.bw[n]=v;},1));});""", r""""""),
-    (r"""function saveS(){try{localStorage.setItem('dash.set2',JSON.stringify(SET));}catch(e){}}""", r"""function saveS(){try{localStorage.setItem('dash.set2',JSON.stringify(SET));}catch(e){}}window.chuCtx={get:function(){return SET;},save:saveS,strip:function(){renderStrip();},media:function(){buildMedia();},icons:ICN,speed:function(){return S.speed;},place:function(){return pos;},trip:function(){return S.trip;},lay:function(){return lay;},setLay:function(a){lay=a;saveL();apply();}};"""),
+    (r"""function saveS(){try{localStorage.setItem('dash.set2',JSON.stringify(SET));}catch(e){}}""", r"""function saveS(){try{localStorage.setItem('dash.set2',JSON.stringify(SET));}catch(e){}}window.chuCtx={get:function(){return SET;},save:saveS,strip:function(){renderStrip();},media:function(){buildMedia();},icons:ICN,speed:function(){return S.speed;},place:function(){return pos;},render:function(){renderInfo();},trip:function(){return S.trip;},lay:function(){return lay;},setLay:function(a){lay=a;saveL();apply();}};"""),
     (r"""function(v){SET.th=v;},28));""", r"""function(v){SET.th=v;},20));"""),
 ]
 for _o, _n in EXTRA_PATCHES:
@@ -3844,11 +4372,13 @@ def restructure_settings(src):
 
 html = restructure_settings(html)
 html = patch_html(html, "g=grp(body,'BACKUP & UPDATES');", SETTINGS_PATCH + "g=grp(body,'BACKUP & UPDATES');")
-html = patch_html(html, "</body>", '<script src="extras.js"></script>\n</body>')
+html = patch_html(html, "</body>", '<script src="extras.js"></script>\n<script src="games.js"></script>\n</body>')
 with open(os.path.join(assets, "index.html"), "w", encoding="utf-8") as f:
     f.write(html)
 with open(os.path.join(assets, "extras.js"), "w", encoding="utf-8") as f:
     f.write(EXTRAS_JS)
+with open(os.path.join(assets, "games.js"), "w", encoding="utf-8") as f:
+    f.write(GAMES_JS)
 with open(os.path.join("android", "app", "debug.keystore"), "wb") as f:
     f.write(base64.b64decode(KEYSTORE_B64))
 print("Android project written to ./android")
