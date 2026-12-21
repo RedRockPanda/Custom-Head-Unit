@@ -43,8 +43,8 @@ android {
         applicationId 'com.customheadunit.app'
         minSdk 26
         targetSdk 34
-        versionCode 15
-        versionName '4.2-alpha'
+        versionCode 16
+        versionName '4.3-alpha'
     }
     signingConfigs {
         debug {
@@ -80,8 +80,15 @@ FILES['app/src/main/AndroidManifest.xml'] = r'''<?xml version="1.0" encoding="ut
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
     <queries>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
         <intent>
             <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
         </intent>
@@ -252,6 +259,12 @@ public class MainActivity extends Activity {
     private final Map<String, AppWidgetHostView> wviews = new HashMap<String, AppWidgetHostView>();
     private final Map<String, String> lastRect = new HashMap<String, String>();
     private Embed embed;
+    private android.speech.tts.TextToSpeech tts;
+    private boolean ttsReady = false;
+    private android.speech.SpeechRecognizer sr;
+    private boolean pendingListen = false;
+    private int pendingMs = 0;
+    private static final int REQ_AUDIO = 15;
     private final float[] grav = new float[3];
     private Sensor gravSensor;
     private final SensorEventListener gravListener = new SensorEventListener() {
@@ -415,6 +428,15 @@ public class MainActivity extends Activity {
             }
         } catch (Exception e) {
         }
+        try {
+            if (tts != null) {
+                tts.shutdown();
+            }
+            if (sr != null) {
+                sr.destroy();
+            }
+        } catch (Exception e) {
+        }
         super.onDestroy();
     }
 
@@ -442,6 +464,16 @@ public class MainActivity extends Activity {
         super.onRequestPermissionsResult(code, perms, results);
         for (int i = 0; i < perms.length && i < results.length; i++) {
             HLog.w("perm", perms[i] + " = " + (results[i] == PackageManager.PERMISSION_GRANTED ? "granted" : "denied"));
+        }
+        if (code == REQ_AUDIO) {
+            boolean ok = results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED;
+            if (ok && pendingListen) {
+                pendingListen = false;
+                listenNow(pendingMs);
+            } else if (!ok) {
+                pendingListen = false;
+                heard("[]", 9);
+            }
         }
     }
 
@@ -704,6 +736,164 @@ public class MainActivity extends Activity {
             }
         } catch (Exception e) {
             HLog.w("power", "location failed: " + e);
+        }
+    }
+
+    private void js(final String code) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                wv.evaluateJavascript(code, null);
+            }
+        });
+    }
+
+    private void spoken(String id) {
+        js("window.chuVoice&&window.chuVoice.onSpoken(" + JSONObject.quote(id) + ")");
+    }
+
+    private void heard(String json, int err) {
+        js("window.chuVoice&&window.chuVoice.onHeard(" + JSONObject.quote(json) + "," + err + ")");
+    }
+
+    private void ensureTts() {
+        if (tts != null) {
+            return;
+        }
+        tts = new android.speech.tts.TextToSpeech(this, new android.speech.tts.TextToSpeech.OnInitListener() {
+            @Override
+            public void onInit(int status) {
+                ttsReady = (status == android.speech.tts.TextToSpeech.SUCCESS);
+                if (ttsReady) {
+                    java.util.Locale l = new java.util.Locale("en", "AU");
+                    if (tts.isLanguageAvailable(l) < 0) {
+                        l = java.util.Locale.getDefault();
+                    }
+                    tts.setLanguage(l);
+                    tts.setOnUtteranceProgressListener(new android.speech.tts.UtteranceProgressListener() {
+                        @Override
+                        public void onStart(String id) {
+                        }
+
+                        @Override
+                        public void onDone(String id) {
+                            spoken(id);
+                        }
+
+                        @Override
+                        public void onError(String id) {
+                            spoken(id);
+                        }
+                    });
+                }
+                HLog.w("voice", "speech ready=" + ttsReady);
+            }
+        });
+    }
+
+    private void speakNow(final String text, final String id, final int tries) {
+        ensureTts();
+        if (!ttsReady) {
+            if (tries < 12) {
+                wv.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        speakNow(text, id, tries + 1);
+                    }
+                }, 400);
+            } else {
+                HLog.w("voice", "speech engine not available");
+                spoken(id);
+            }
+            return;
+        }
+        tts.speak(text, android.speech.tts.TextToSpeech.QUEUE_FLUSH, new Bundle(), id);
+    }
+
+    private void listenNow(final int ms) {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            pendingListen = true;
+            pendingMs = ms;
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_AUDIO);
+            return;
+        }
+        if (!android.speech.SpeechRecognizer.isRecognitionAvailable(this)) {
+            HLog.w("voice", "no speech recogniser on this tablet");
+            heard("[]", -2);
+            return;
+        }
+        if (sr != null) {
+            try {
+                sr.destroy();
+            } catch (Exception e) {
+            }
+        }
+        sr = android.speech.SpeechRecognizer.createSpeechRecognizer(this);
+        sr.setRecognitionListener(new android.speech.RecognitionListener() {
+            @Override
+            public void onReadyForSpeech(Bundle b) {
+            }
+
+            @Override
+            public void onBeginningOfSpeech() {
+            }
+
+            @Override
+            public void onRmsChanged(float v) {
+            }
+
+            @Override
+            public void onBufferReceived(byte[] b) {
+            }
+
+            @Override
+            public void onEndOfSpeech() {
+            }
+
+            @Override
+            public void onPartialResults(Bundle b) {
+            }
+
+            @Override
+            public void onEvent(int t, Bundle b) {
+            }
+
+            @Override
+            public void onError(int e) {
+                HLog.w("voice", "listen error " + e);
+                heard("[]", e);
+            }
+
+            @Override
+            public void onResults(Bundle b) {
+                java.util.ArrayList<String> r = b.getStringArrayList(android.speech.SpeechRecognizer.RESULTS_RECOGNITION);
+                JSONArray a = new JSONArray();
+                if (r != null) {
+                    for (String x : r) {
+                        a.put(x);
+                    }
+                }
+                heard(a.toString(), 0);
+            }
+        });
+        Intent i = new Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+        i.putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL, android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+        i.putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE, "en-AU");
+        i.putExtra(android.speech.RecognizerIntent.EXTRA_MAX_RESULTS, 5);
+        i.putExtra(android.speech.RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L);
+        sr.startListening(i);
+    }
+
+    private void stopVoice() {
+        pendingListen = false;
+        try {
+            if (tts != null) {
+                tts.stop();
+            }
+            if (sr != null) {
+                sr.cancel();
+            }
+        } catch (Exception e) {
         }
     }
 
@@ -1012,6 +1202,36 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void embedRestart(String pkg) {
             embed.restart(pkg);
+        }
+
+        @JavascriptInterface
+        public void voiceSpeak(final String text, final String id) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    speakNow(text, id, 0);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void voiceListen(final int ms) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    listenNow(ms);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void voiceStop() {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    stopVoice();
+                }
+            });
         }
 
         @JavascriptInterface
@@ -3317,6 +3537,15 @@ EXTRAS_JS = r'''(function(){
     A.embedAdd(zone,pkg);
     setTimeout(function(){showApp(pkg);embRefresh();},250);
   }
+  window.chuClaudeHost=function(){
+    var pkg='com.anthropic.claude';
+    if(emb.state!==2){say('Shizuku is not running: start it to host with Claude');return;}
+    openApp(pkg);
+    setTimeout(function(){
+      try{A.embedText(pkg,'Please be the host of a fun, fast game show for me while I drive. Ask one question at a time, keep score, and keep every turn very short because I will answer by voice. Start now.');}catch(e){}
+      setTimeout(function(){try{A.embedKey(pkg,66);}catch(e){}setTimeout(function(){try{A.embedVoice(pkg);}catch(e){}},4000);},700);
+    },2500);
+  };
   window.chuTabApp=function(pkg){if(suppressTab){return;}openApp(pkg,'media');};
   function claudeVoice(){
     var pkg='com.anthropic.claude';
@@ -3634,42 +3863,8 @@ EXTRAS_JS = r'''(function(){
   };
   layEnsure();
   function flipSec(){try{var v=parseInt(localStorage.getItem('chu.flip'),10);return isNaN(v)?0:v;}catch(e){return 0;}}
-  var tileN={},tilePaused={};
-  function infoAll(){var o={};try{o=JSON.parse(localStorage.getItem('chu.info'))||{};}catch(e){}return o;}
-  function infoCfg(id){return infoAll()[id]||{};}
-  function infoCfgSet(id,v){var o=infoAll();o[id]=v;try{localStorage.setItem('chu.info',JSON.stringify(o));}catch(e){}}
-  function infoApply(id){
-    var c=infoCfg(id),ctx=window.chuCtx;if(!ctx||!c.items||!c.items.length){return;}
-    var per=Math.max(1,Math.min(4,c.per||1)),pages=[],i;
-    for(i=0;i<c.items.length;i+=per){pages.push(c.items.slice(i,i+per));}
-    var n=ctx.lay().indexOf(id);if(n<0){return;}
-    ctx.get().sp[n]=pages;ctx.save();if(ctx.render){ctx.render();}
-  }
-  function tileCtl(w,id){
-    var c=infoCfg(id),sec=(typeof c.sec==='number')?c.sec:flipSec(),d=w.querySelector('.chuTileCtl');
-    if(!d){
-      d=document.createElement('button');d.type='button';d.className='chuTileCtl';
-      d.style.cssText='position:absolute;left:8px;bottom:8px;z-index:3;width:46px;height:36px;border-radius:10px;border:1px solid var(--edge);background:var(--pan2);color:var(--amber);font-size:18px;cursor:pointer;opacity:.85';
-      d.addEventListener('click',function(e){e.stopPropagation();tilePaused[id]=!tilePaused[id];});
-      w.appendChild(d);
-    }
-    d.style.display=sec>0?'block':'none';d.textContent=tilePaused[id]?'\u25b6':'\u23f8';
-  }
-  setInterval(function(){
-    ['i1','i2','i3'].forEach(function(id){
-      var w=document.getElementById('w-'+id),t=document.getElementById('info-'+id);
-      if(!w||w.hidden||!t){return;}
-      tileCtl(w,id);
-      var c=infoCfg(id),sec=(typeof c.sec==='number')?c.sec:flipSec();
-      if(sec<=0||tilePaused[id]){tileN[id]=0;return;}
-      tileN[id]=(tileN[id]||0)+1;if(tileN[id]<sec){return;}tileN[id]=0;t.click();
-    });
-  },1000);
   window.chuUI.layout=function(g,H){
-    g.appendChild(H.mk('div','hint','The Main window (your map app) is always the large one. The Media window sits under the Information windows. Adding Information windows never shrinks the Main window.'));
-    g.appendChild(H.field('Information windows',H.sel([['1','1'],['2','2'],['3','3']],String(layCfg().info),function(v){try{localStorage.setItem('chu.lay',JSON.stringify({info:+v}));}catch(e){}layEnsure();if(window.chuLayout){window.chuLayout();}})));
-    g.appendChild(delayRow(H,'Flip pages every',' sec',60,flipSec,function(v){try{localStorage.setItem('chu.flip',String(v));}catch(e){}}));
-    g.appendChild(H.mk('div','hint','0 = pages only change when you tap an Information window. What each page shows is set under Advanced > Info pages (it includes trip time, average speed and top speed).'));
+    g.appendChild(H.mk('div','hint','The Main window (your map app) is always the large one. The Media window sits under the Information windows. Adding Information windows never shrinks the Main window. Everything about the Information windows (how many, pages, timers) is in the Information windows group.'));
   };
 
   // ===== trip statistics for the information pages =====
@@ -3724,30 +3919,98 @@ EXTRAS_JS = r'''(function(){
     render();
   };
 
-  // ===== information windows: items, items per page, own timer =====
+  // ===== information windows: everything in one place =====
   var INFO_ITEMS=[['place','Place'],['time','Time'],['weather','Weather'],['temp','Temperature'],['speed','Speed'],['heading','Heading'],['compass','Compass'],['trip','Trip distance'],['triptime','Trip time'],['avgspeed','Average speed'],['maxspeed','Top speed'],['slope','Slope'],['sun','Sunrise and sunset'],['date','Date'],['battery','Tablet battery'],['net','Connection']];
+  function pageSecAll(){var o={};try{o=JSON.parse(localStorage.getItem('chu.pagesec'))||{};}catch(e){}return o;}
+  function pageSecGet(id,i){var a=pageSecAll()[id];return (a&&typeof a[i]==='number')?a[i]:0;}
+  function pageSecStore(id,a){var o=pageSecAll();o[id]=a;try{localStorage.setItem('chu.pagesec',JSON.stringify(o));}catch(e){}}
+  function pageSecArr(id,len){var a=(pageSecAll()[id]||[]).slice();while(a.length<len){a.push(0);}return a;}
+  function tilePages(id){var c=window.chuCtx;if(!c){return null;}var n=c.lay().indexOf(id);return n<0?null:c.get().sp[n];}
   window.chuUI.infoWin=function(g,H){
-    g.appendChild(H.mk('div','hint','Choose what each Information window shows. Items per page: 1 shows one big item at a time, 2 to 4 show several together. The flip timer belongs to each window (0 = only when you tap it). A small pause button appears on a window while its timer is running.'));
-    var I=layCfg().info;
-    ['i1','i2','i3'].slice(0,I).forEach(function(id,k){
+    var ctx=window.chuCtx;if(!ctx){return;}
+    g.appendChild(H.mk('div','hint','All the Information window settings are here. Each window has pages, and each page shows the items you tick. Pages change when you tap the window, or by themselves on a timer. A small pause button appears on a window while its timer is running.'));
+    g.appendChild(H.field('Information windows',H.sel([['1','1'],['2','2'],['3','3']],String(layCfg().info),function(v){try{localStorage.setItem('chu.lay',JSON.stringify({info:+v}));}catch(e){}layEnsure();if(window.chuLayout){window.chuLayout();}buildAll();})));
+    g.appendChild(delayRow(H,'Default flip time',' sec',60,flipSec,function(v){try{localStorage.setItem('chu.flip',String(v));}catch(e){}}));
+    g.appendChild(H.field('Tablet is mounted',H.sel([['upright','Upright on the dash'],['flat','Flat, screen facing up']],tiltCfg().mount,function(v){tiltSet({mount:v,ref:null});})));
+    var r0=H.mk('div','erow');
+    r0.appendChild(H.btn('Calibrate slope (car on level ground)',function(){window.chuTiltCal();H.toast('Slope calibrated');}));
+    r0.appendChild(H.btn('Reset trip distance and stats',function(){if(ctx.resetTrip){ctx.resetTrip();}if(window.chuTripReset){window.chuTripReset();}H.toast('Trip reset');}));
+    g.appendChild(r0);
+    var holder=H.mk('div',null);g.appendChild(holder);
+    function buildAll(){
+      holder.textContent='';
+      ['i1','i2','i3'].slice(0,layCfg().info).forEach(function(id,k){holder.appendChild(winBox(id,k));});
+    }
+    function winBox(id,k){
       var box=H.mk('div','ed');box.appendChild(H.mk('b',null,'Information window '+(k+1)));
-      var c=infoCfg(id),items=c.items||[],chips=H.mk('div','pr');
-      INFO_ITEMS.forEach(function(it){
-        var l=document.createElement('label'),cb=document.createElement('input');cb.type='checkbox';cb.checked=items.indexOf(it[0])>-1;
-        cb.addEventListener('change',function(){
-          var cur=infoCfg(id),a=(cur.items||[]).filter(function(x){return x!==it[0];});
-          if(cb.checked){a.push(it[0]);}
-          cur.items=INFO_ITEMS.map(function(q){return q[0];}).filter(function(x){return a.indexOf(x)>-1;});
-          infoCfgSet(id,cur);infoApply(id);
+      box.appendChild(delayRow(H,'Flip every',' sec',60,function(){var q=infoCfg(id);return typeof q.sec==='number'?q.sec:flipSec();},function(v){var q=infoCfg(id);q.sec=v;infoCfgSet(id,q);}));
+      var list=H.mk('div',null);box.appendChild(list);
+      function changed(){ctx.save();if(ctx.render){ctx.render();}draw();}
+      function draw(){
+        list.textContent='';
+        var pg=tilePages(id);if(!pg){return;}
+        var secs=pageSecArr(id,pg.length);
+        pg.forEach(function(items,i){
+          var ed=H.mk('div','ed'),top=H.mk('div','erow');
+          top.appendChild(H.mk('b',null,'Page '+(i+1)));
+          top.appendChild(H.btn('\u2191',function(){if(i>0){var t=pg[i];pg[i]=pg[i-1];pg[i-1]=t;var a=pageSecArr(id,pg.length);var x=a[i];a[i]=a[i-1];a[i-1]=x;pageSecStore(id,a);changed();}}));
+          top.appendChild(H.btn('\u2193',function(){if(i<pg.length-1){var t=pg[i];pg[i]=pg[i+1];pg[i+1]=t;var a=pageSecArr(id,pg.length);var x=a[i];a[i]=a[i+1];a[i+1]=x;pageSecStore(id,a);changed();}}));
+          top.appendChild(H.btn('\u00d7',function(){if(pg.length>1){pg.splice(i,1);var a=pageSecArr(id,pg.length+1);a.splice(i,1);pageSecStore(id,a);changed();}}));
+          ed.appendChild(top);
+          var chips=H.mk('div','pr');
+          INFO_ITEMS.forEach(function(it){
+            var l=document.createElement('label'),cb=document.createElement('input');cb.type='checkbox';cb.checked=items.indexOf(it[0])>-1;
+            cb.addEventListener('change',function(){
+              var a=items.filter(function(x){return x!==it[0];});if(cb.checked){a.push(it[0]);}
+              pg[i]=INFO_ITEMS.map(function(q){return q[0];}).filter(function(x){return a.indexOf(x)>-1;});items=pg[i];ctx.save();if(ctx.render){ctx.render();}
+            });
+            l.appendChild(cb);l.appendChild(document.createTextNode(it[1]));chips.appendChild(l);
+          });
+          ed.appendChild(chips);
+          ed.appendChild(delayRow(H,'Show this page for (0 = window timer)',' sec',60,function(){return pageSecGet(id,i);},function(v){var a=pageSecArr(id,pg.length);a[i]=v;pageSecStore(id,a);}));
+          list.appendChild(ed);
         });
-        l.appendChild(cb);l.appendChild(document.createTextNode(it[1]));chips.appendChild(l);
-      });
-      box.appendChild(chips);
-      box.appendChild(H.field('Items per page',H.sel([['1','1 (one at a time)'],['2','2'],['3','3'],['4','4']],String(c.per||1),function(v){var cur=infoCfg(id);cur.per=+v;infoCfgSet(id,cur);infoApply(id);})));
-      box.appendChild(delayRow(H,'Flip every',' sec',60,function(){var q=infoCfg(id);return typeof q.sec==='number'?q.sec:flipSec();},function(v){var cur=infoCfg(id);cur.sec=v;infoCfgSet(id,cur);}));
-      g.appendChild(box);
-    });
+      }
+      box.appendChild(H.btn('+ Add page',function(){var pg=tilePages(id);if(pg){pg.push(['time']);changed();}}));
+      draw();return box;
+    }
+    buildAll();
   };
+
+  // ===== flip timers: one per window, optionally one per page =====
+  var tileN={},tilePaused={},tileLast={};
+  function infoAll(){var o={};try{o=JSON.parse(localStorage.getItem('chu.info'))||{};}catch(e){}return o;}
+  function infoCfg(id){return infoAll()[id]||{};}
+  function infoCfgSet(id,v){var o=infoAll();o[id]=v;try{localStorage.setItem('chu.info',JSON.stringify(o));}catch(e){}}
+  function tileSec(id){
+    var c=infoCfg(id),win=(typeof c.sec==='number')?c.sec:flipSec(),ctx=window.chuCtx,pg=tilePages(id)||[],orig=[],i;
+    for(i=0;i<pg.length;i++){if(pg[i]&&pg[i].length){orig.push(i);}}
+    var any=win>0,idx=0,use=win;
+    if(orig.length&&ctx&&ctx.pis){idx=ctx.pis(id)%orig.length;var ps=pageSecGet(id,orig[idx]);if(ps>0){use=ps;}}
+    for(i=0;i<orig.length;i++){if(pageSecGet(id,orig[i])>0){any=true;}}
+    return {use:use,any:any,idx:idx};
+  }
+  function tileCtl(w,id,any){
+    var d=w.querySelector('.chuTileCtl');
+    if(!d){
+      d=document.createElement('button');d.type='button';d.className='chuTileCtl';
+      d.style.cssText='position:absolute;right:6px;bottom:6px;z-index:3;width:30px;height:26px;border-radius:8px;border:1px solid var(--edge);background:var(--pan2);color:var(--amber);font-size:13px;cursor:pointer;opacity:.8;padding:0';
+      d.addEventListener('click',function(e){e.stopPropagation();tilePaused[id]=!tilePaused[id];});
+      w.appendChild(d);
+    }
+    d.style.display=any?'block':'none';d.textContent=tilePaused[id]?'\u25b6':'\u23f8';
+  }
+  setInterval(function(){
+    ['i1','i2','i3'].forEach(function(id){
+      var w=document.getElementById('w-'+id),t=document.getElementById('info-'+id);
+      if(!w||w.hidden||!t){return;}
+      var ts=tileSec(id);
+      tileCtl(w,id,ts.any);
+      if(tileLast[id]!==ts.idx){tileLast[id]=ts.idx;tileN[id]=0;}
+      if(ts.use<=0||tilePaused[id]){tileN[id]=0;return;}
+      tileN[id]=(tileN[id]||0)+1;if(tileN[id]<ts.use){return;}tileN[id]=0;t.click();
+    });
+  },1000);
 
   // ===== built-in keyboard =====
   function kbCfg(){try{var s=JSON.parse(localStorage.getItem('chu.kb'));if(s&&typeof s.on==='boolean'){return s;}}catch(e){}return {on:true};}
@@ -3852,9 +4115,6 @@ EXTRAS_JS = r'''(function(){
     return (v>=0?'+':'')+v.toFixed(1)+'\u00b0';
   };
   window.chuUI.extras2=function(g,H){
-    g.appendChild(H.field('Tablet is mounted',H.sel([['upright','Upright on the dash'],['flat','Flat, screen facing up']],tiltCfg().mount,function(v){tiltSet({mount:v,ref:null});})));
-    g.appendChild(H.btn('Calibrate slope (car on level ground)',function(){window.chuTiltCal();H.toast('Slope calibrated');}));
-    g.appendChild(H.mk('div','hint','Tick Slope in an Information window to see pitch (nose up is +) and roll. Calibrate once with the car parked on flat ground.'));
     var ss=H.mk('a','b','Open Android sound settings');ss.href='intent:#Intent;action=android.settings.SOUND_SETTINGS;end';g.appendChild(ss);
     g.appendChild(H.mk('div','hint','Separate app sound (under Sounds and vibration) can send one app, such as Waze, to Bluetooth headphones while everything else plays to the car. A wired FM transmitter or aux cable keeps the Bluetooth slot free for the headphones.'));
   };
@@ -3925,7 +4185,7 @@ EXTRAS_JS = r'''(function(){
 
   // ===== panels, sliders =====
   var st0=document.createElement('style');
-  st0.textContent='body.chu-blank #w-map .fill{visibility:hidden}body.chu-blank #w-media .embed{visibility:hidden}input[type=range]{touch-action:pan-y}.sl{touch-action:pan-y}@keyframes chuhold{from{box-shadow:inset 0 0 0 0 var(--amber)}to{box-shadow:inset 0 0 0 7px var(--amber)}}.ic.chu-hold{animation:chuhold 2s linear forwards}#w-media .tab{height:68px;min-height:68px;max-height:68px}#w-media .tab .tl{font-size:clamp(15px,calc(9cqw/var(--nb,1)),26px)}#w-media .tab svg,#w-media .tab img{width:30px;height:30px}';
+  st0.textContent='body.chu-blank #w-map .fill{visibility:hidden}body.chu-blank #w-media .embed{visibility:hidden}input[type=range]{touch-action:pan-y}.sl{touch-action:pan-y}.ex{width:28px!important;height:28px!important;font-size:15px!important;top:6px!important;right:6px!important;border-radius:8px!important}.tabs{padding-right:40px!important}.tw{padding-right:40px!important}@keyframes chuhold{from{box-shadow:inset 0 0 0 0 var(--amber)}to{box-shadow:inset 0 0 0 7px var(--amber)}}.ic.chu-hold{animation:chuhold 2s linear forwards}#w-media .tab{height:68px;min-height:68px;max-height:68px}#w-media .tab .tl{font-size:clamp(15px,calc(9cqw/var(--nb,1)),26px)}#w-media .tab svg,#w-media .tab img{width:30px;height:30px}';
   document.head.appendChild(st0);
   function prevOn(){try{return localStorage.getItem('chu.preview')==='1';}catch(e){return false;}}
   function prevApply(){document.body.classList.toggle('chu-blank',!prevOn());}
@@ -4115,12 +4375,10 @@ GAMES_JS = r'''(function () {
   };
 
   // ---------- Prompt decks ----------
-  GAMES.wyr = function (c) {
-    deck(c, ['Would you rather always be 10 minutes late or always be 20 minutes early?', 'Would you rather have a pet dinosaur or a pet dragon?', 'Would you rather be able to fly or be invisible?', 'Would you rather only eat pizza or only eat tacos for a year?', 'Would you rather live at the beach or in the mountains?', 'Would you rather talk to animals or speak every language?', 'Would you rather have a rewind button or a pause button for your life?', 'Would you rather ride a giant rabbit or a tiny elephant?', 'Would you rather never use a phone again or never watch TV again?', 'Would you rather explore space or the deep ocean?', 'Would you rather have super speed or super strength?', 'Would you rather always have to hop or always have to skip?', 'Would you rather have a rainy holiday with great food or a sunny one with bad food?', 'Would you rather be a famous singer or a famous footballer?', 'Would you rather have no homework forever or no chores forever?', 'Would you rather swim with sharks or climb a volcano?', 'Would you rather have a treehouse or a houseboat?', 'Would you rather eat a bug or a spoonful of mustard?', 'Would you rather be the smallest in a giant world or the biggest in a tiny world?', 'Would you rather have a robot helper or a magic carpet?', 'Would you rather never be hungry or never be tired?', 'Would you rather meet a mermaid or a unicorn?'], 'Everyone picks one and says why.');
-  };
-  GAMES.starters = function (c) {
-    deck(c, ['What is the best meal you have ever had?', 'If you could visit anywhere tomorrow, where would you go?', 'What is your favourite family memory?', 'What is something you are looking forward to?', 'What would you do with a free day and no plans?', 'Which three things would you take to a desert island?', 'What is the funniest thing you have seen this year?', 'Who is someone you admire and why?', 'What skill would you love to learn?', 'What is your favourite thing about where you live?', 'If you could have dinner with anyone, who would it be?', 'What was your favourite toy as a child?', 'What is the nicest thing someone has done for you?', 'If you won the lottery, what is the first thing you would do?', 'What is your favourite song to sing along to?', 'What is the best trip you have ever taken?', 'If you could be any animal for a day, which one?', 'What job would you do if money did not matter?'], 'Take turns to answer.');
-  };
+  var WYR = ['Would you rather always be 10 minutes late or always be 20 minutes early?', 'Would you rather have a pet dinosaur or a pet dragon?', 'Would you rather be able to fly or be invisible?', 'Would you rather only eat pizza or only eat tacos for a year?', 'Would you rather live at the beach or in the mountains?', 'Would you rather talk to animals or speak every language?', 'Would you rather have a rewind button or a pause button for your life?', 'Would you rather ride a giant rabbit or a tiny elephant?', 'Would you rather never use a phone again or never watch TV again?', 'Would you rather explore space or the deep ocean?', 'Would you rather have super speed or super strength?', 'Would you rather always have to hop or always have to skip?', 'Would you rather have a rainy holiday with great food or a sunny one with bad food?', 'Would you rather be a famous singer or a famous footballer?', 'Would you rather have no homework forever or no chores forever?', 'Would you rather swim with sharks or climb a volcano?', 'Would you rather have a treehouse or a houseboat?', 'Would you rather eat a bug or a spoonful of mustard?', 'Would you rather be the smallest in a giant world or the biggest in a tiny world?', 'Would you rather have a robot helper or a magic carpet?', 'Would you rather never be hungry or never be tired?', 'Would you rather meet a mermaid or a unicorn?'];
+  GAMES.wyr = function (c) { deck(c, WYR, 'Everyone picks one and says why.'); };
+  var STARTERS = ['What is the best meal you have ever had?', 'If you could visit anywhere tomorrow, where would you go?', 'What is your favourite family memory?', 'What is something you are looking forward to?', 'What would you do with a free day and no plans?', 'Which three things would you take to a desert island?', 'What is the funniest thing you have seen this year?', 'Who is someone you admire and why?', 'What skill would you love to learn?', 'What is your favourite thing about where you live?', 'If you could have dinner with anyone, who would it be?', 'What was your favourite toy as a child?', 'What is the nicest thing someone has done for you?', 'If you won the lottery, what is the first thing you would do?', 'What is your favourite song to sing along to?', 'What is the best trip you have ever taken?', 'If you could be any animal for a day, which one?', 'What job would you do if money did not matter?'];
+  GAMES.starters = function (c) { deck(c, STARTERS, 'Take turns to answer.'); };
   GAMES.story = function (c) {
     deck(c, ['Once upon a time, a kangaroo found a map in the car park\u2026', 'One morning, the road ahead turned into a river of jelly\u2026', 'The radio suddenly started talking to us\u2026', 'At the next servo, a very small dragon asked for a lift\u2026', 'Nobody knew why the caravan in front was glowing\u2026', 'We rounded the bend and saw a castle made of pies\u2026', 'The sat nav said, \u201cTurn left into the sky\u201d\u2026', 'A koala in a hard hat waved us down\u2026'], 'Each person adds one sentence. Try \u201cFortunately\u2026\u201d then \u201cUnfortunately\u2026\u201d to keep it going.');
   };
@@ -4146,15 +4404,244 @@ GAMES_JS = r'''(function () {
     c.appendChild(row); upd();
   };
 
+  // ---------- voice host ----------
+  var VA = window.Android || null, vid = 0, sayWait = {}, hearWait = null, hostRun = 0, screenEl = null, heardEl = null;
+  window.chuVoice = {
+    onSpoken: function (id) { var f = sayWait[id]; if (f) { delete sayWait[id]; f(); } },
+    onHeard: function (json, err) { var f = hearWait; hearWait = null; if (f) { var a = []; try { a = JSON.parse(json); } catch (e) { } f(a, err); } }
+  };
+  function norm(t) { return String(t || '').toLowerCase().replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim(); }
+  function show(t) { if (screenEl) { screenEl.textContent = t; } }
+  function setHeard(t) { if (heardEl) { heardEl.textContent = 'Heard: ' + t; } }
+  function alive(tok) { return tok === hostRun; }
+  function sayP(t) {
+    show(t);
+    return new Promise(function (res) {
+      if (!VA || !VA.voiceSpeak) { res(); return; }
+      var id = 's' + (++vid); sayWait[id] = res;
+      try { VA.voiceSpeak(t, id); } catch (e) { delete sayWait[id]; res(); }
+    });
+  }
+  function hearP(ms) {
+    return new Promise(function (res) {
+      if (!VA || !VA.voiceListen) { res({ alts: [], err: -3 }); return; }
+      hearWait = function (a, err) { res({ alts: a, err: err }); };
+      try { VA.voiceListen(ms || 9000); } catch (e) { hearWait = null; res({ alts: [], err: -3 }); }
+    });
+  }
+  function stopHost() {
+    hostRun++;
+    try { if (VA && VA.voiceStop) { VA.voiceStop(); } } catch (e) { }
+    Object.keys(sayWait).forEach(function (k) { var f = sayWait[k]; delete sayWait[k]; f(); });
+    if (hearWait) { var f = hearWait; hearWait = null; f([], -9); }
+  }
+  var CORRECT = ['Correct!', 'You got it!', 'Brilliant!', 'Spot on!', 'Yes! Well done!'];
+  var WRONG = ['Oh, so close!', 'Not this time!', 'Ooh, unlucky!', 'Nope, but nice try!'];
+  var REACT = ['Bold choice! Next one.', 'I would have said the same. Another?', 'Ooh, interesting! Here comes the next.', 'Good answer! Ready for another?', 'Love it. Next!'];
+  // Speaks a prompt, listens, and returns the heard phrases, 'STOP', or null when the game should end.
+  async function ask(tok, prompt, quiet) {
+    var misses = 0;
+    while (alive(tok)) {
+      if (prompt && misses === 0) { await sayP(prompt); }
+      else if (misses > 0 && !quiet) { await sayP(misses === 1 ? 'Sorry, I did not catch that. Try again.' : 'Are you still there? Say stop to end the game.'); }
+      if (!alive(tok)) { return null; }
+      var r = await hearP(9000);
+      if (!alive(tok)) { return null; }
+      if (r.alts.length) {
+        setHeard(r.alts[0]);
+        if (/\b(stop|quit|exit)\b|end game/.test(norm(r.alts[0]))) { return 'STOP'; }
+        return r.alts;
+      }
+      if (r.err === 9 || r.err === -2 || r.err === -3) { await sayP('Voice is not available. Please allow the microphone and check the internet connection.'); return null; }
+      misses++;
+      if (!quiet && misses >= 4) { await sayP('I will be here when you want to play again.'); return null; }
+    }
+    return null;
+  }
+  var LET = { a: ['a', 'eh', 'hey', 'ay'], b: ['b', 'be', 'bee'], c: ['c', 'see', 'sea'], d: ['d', 'dee'], e: ['e', 'ee'], f: ['f', 'ef'], g: ['g', 'gee', 'jee'], h: ['h', 'aitch'], i: ['i', 'eye'], j: ['j', 'jay'], k: ['k', 'kay', 'okay'], l: ['l', 'el'], m: ['m', 'em'], n: ['n', 'en'], o: ['o', 'oh'], p: ['p', 'pee'], q: ['q', 'queue', 'cue'], r: ['r', 'are'], s: ['s', 'ess'], t: ['t', 'tee', 'tea'], u: ['u', 'you'], v: ['v', 'vee'], w: ['w', 'double you'], x: ['x', 'ex'], y: ['y', 'why'], z: ['z', 'zed', 'zee'] };
+  function pickOption(alts, opts) {
+    var ks = ['a', 'b', 'c', 'd'];
+    for (var i = 0; i < alts.length; i++) {
+      var t = norm(alts[i]).replace(/^(it is |its |option |answer |letter |i think |is it |maybe )+/, '');
+      for (var k = 0; k < 4; k++) { if (LET[ks[k]].indexOf(t) > -1) { return k; } }
+      var best = -1, bs = 0;
+      for (var j = 0; j < opts.length; j++) {
+        var o = norm(opts[j]); if (!o) { continue; }
+        var sc = 0;
+        if (t === o) { sc = 1; } else if (t.indexOf(o) > -1 || (o.indexOf(t) > -1 && t.length > 2)) { sc = 0.9; }
+        else { var ta = t.split(' '), oa = o.split(' '), hit = 0; oa.forEach(function (w) { if (ta.indexOf(w) > -1) { hit++; } }); sc = hit / oa.length * 0.8; }
+        if (sc > bs) { bs = sc; best = j; }
+      }
+      if (bs >= 0.6) { return best; }
+    }
+    return -1;
+  }
+  function yn(alts) {
+    var t = norm(alts[0]);
+    if (/\b(yes|yeah|yep|yup|correct|right|sure|affirmative)\b/.test(t)) { return true; }
+    if (/\b(no|nope|nah)\b/.test(t)) { return false; }
+    if (/sometimes|maybe|not sure|dont know|don t know/.test(t)) { return null; }
+    return undefined;
+  }
+  async function hostTrivia(tok) {
+    var cats = ['General', 'Australia', 'Animals', 'Science', 'Movies and TV', 'Music', 'Kids'];
+    var r = await ask(tok, 'Which category? ' + cats.join(', ') + ', or say surprise me.');
+    if (!r || r === 'STOP') { return; }
+    var t = norm(r.join(' ')), cat = 'All';
+    cats.forEach(function (c) { if (t.indexOf(norm(c).split(' ')[0]) > -1) { cat = c; } });
+    if (/movie|tv|television/.test(t)) { cat = 'Movies and TV'; }
+    var pool = shuffle(QS.filter(function (q) { return cat === 'All' || q[0] === cat; })).slice(0, 10), score = 0, n = 0, L = ['A', 'B', 'C', 'D'];
+    await sayP('Welcome to the show! Ten questions, ' + (cat === 'All' ? 'all categories' : cat) + '. Answer with the letter or the answer itself. Here we go!');
+    for (var i = 0; i < pool.length && alive(tok); i++) {
+      var q = pool[i];
+      var ans = await ask(tok, 'Question ' + (i + 1) + '. ' + q[1] + ' ' + q[2].map(function (o, k) { return L[k] + ', ' + o + '.'; }).join(' '));
+      if (!ans || ans === 'STOP') { break; }
+      var idx = pickOption(ans, q[2]); n++;
+      if (idx === q[3]) { score++; await sayP(pick(CORRECT) + ' That is ' + q[2][q[3]] + '. Score: ' + score + '.'); }
+      else if (idx < 0) { await sayP('Hmm, I did not match that one. The answer was ' + q[2][q[3]] + '.'); }
+      else { await sayP(pick(WRONG) + ' The answer was ' + q[2][q[3]] + '. Score: ' + score + '.'); }
+    }
+    if (alive(tok) && n) { await sayP('Final score: ' + score + ' out of ' + n + '. ' + (score >= 8 ? 'Superstar!' : score >= 5 ? 'Nicely done!' : 'Good effort, we will get them next time!')); }
+  }
+  async function hostDeck(tok, items, intro) {
+    await sayP(intro);
+    var order = shuffle(items);
+    for (var i = 0; alive(tok); i++) {
+      var r = await ask(tok, order[i % order.length]);
+      if (!r || r === 'STOP') { return; }
+      await sayP(pick(REACT));
+    }
+  }
+  async function hostCats(tok) {
+    var CAT = ['Animals', 'Foods', 'Countries', 'Things in a kitchen', 'Boys names', 'Girls names', 'Movies', 'Sports', 'Things at the beach', 'Jobs', 'Fruits and vegetables', 'Cities', 'Things with wheels', 'Musical instruments', 'Colours', 'Things you wear'];
+    await sayP('Categories! I give you a category and a letter. You have thirty seconds to name as many as you can. Say stop to finish.');
+    while (alive(tok)) {
+      var letter = pick('ABCDEFGHIJKLMNOPRSTUVW'.split('')), cat = pick(CAT);
+      await sayP('Your category is ' + cat + ', starting with ' + letter + '. Thirty seconds. Go!');
+      var end = Date.now() + 30000, words = [], stopped = false;
+      while (alive(tok) && Date.now() < end) {
+        var r = await hearP(Math.max(3000, end - Date.now()));
+        if (!alive(tok)) { return; }
+        if (r.alts.length) {
+          setHeard(r.alts[0]); var t = norm(r.alts[0]);
+          if (/\bstop\b/.test(t)) { stopped = true; break; }
+          t.split(' ').forEach(function (w) { if (w && w.charAt(0) === letter.toLowerCase() && words.indexOf(w) < 0) { words.push(w); } });
+        } else if (r.err === 9 || r.err === -2 || r.err === -3) { await sayP('Voice is not available.'); return; }
+      }
+      if (stopped) { return; }
+      await sayP('Time! I heard ' + words.length + ' words starting with ' + letter + (words.length ? ': ' + words.slice(0, 8).join(', ') : '') + '. ' + (words.length >= 8 ? 'Wow!' : words.length >= 4 ? 'Good going!' : 'Have another go!'));
+      var more = await ask(tok, 'Another round? Say yes, or stop.');
+      if (!more || more === 'STOP' || /\bno\b/.test(norm(more[0]))) { return; }
+    }
+  }
+  // A voice scorekeeper: call things out as you spot them and it ticks them off.
+  async function hostFinder(tok, list, intro, noun) {
+    var found = {}, left = list.length;
+    await sayP(intro);
+    while (alive(tok) && left > 0) {
+      var r = await ask(tok, '', true);
+      if (!r || r === 'STOP') { return; }
+      var t = ' ' + norm(r.join(' | ')).replace(/ \| /g, ' | ') + ' ', gained = [];
+      if (/what is left|what s left|how many|what do we need|what are left/.test(t)) {
+        var rest = list.filter(function (x) { return !found[x[0]]; }).map(function (x) { return x[0]; });
+        await sayP(rest.length + ' to go: ' + rest.slice(0, 10).join(', ') + '.'); continue;
+      }
+      if (/start again|reset|new game/.test(t)) { found = {}; left = list.length; await sayP('Fresh start! ' + left + ' ' + noun + ' to find.'); continue; }
+      list.forEach(function (x) {
+        if (found[x[0]]) { return; }
+        for (var i = 0; i < x[1].length; i++) { if (t.indexOf(' ' + x[1][i] + ' ') > -1) { found[x[0]] = 1; left--; gained.push(x[0]); return; } }
+      });
+      if (gained.length) { await sayP(gained.join(', ') + '! ' + (left ? left + ' to go.' : '')); }
+    }
+    if (alive(tok) && !left) { await sayP('That is every one of them! Fantastic spotting!'); }
+  }
+  async function hostAlpha(tok) {
+    var list = 'abcdefghijklmnopqrstuvwxyz'.split('').map(function (l) { return [l.toUpperCase(), LET[l].concat(['letter ' + l])]; });
+    await hostFinder(tok, list, 'The alphabet game! Find the letters A to Z on signs and plates. Call each letter out when you spot it. Ask what is left any time.', 'letters');
+  }
+  async function hostPlates(tok) {
+    var list = [['Victoria', ['vic', 'victoria', 'v i c']], ['New South Wales', ['nsw', 'new south wales', 'n s w']], ['Queensland', ['qld', 'queensland', 'q l d']], ['South Australia', ['south australia', 's a']], ['Western Australia', ['western australia', 'w a']], ['Tasmania', ['tas', 'tasmania']], ['Northern Territory', ['nt', 'northern territory', 'n t']], ['A C T', ['act', 'a c t', 'canberra']], ['a personalised plate', ['personalised', 'personalized', 'custom', 'vanity']]];
+    await hostFinder(tok, list, 'Number plate hunt! Call out each state or territory when you spot a plate from there. Ask what is left any time.', 'plates');
+  }
+  var AT = { m: 'Is it a mammal?', b: 'Is it a bird?', r: 'Is it a reptile?', i: 'Is it an insect or a spider?', w: 'Does it live mostly in the water?', f: 'Can it fly?', q: 'Does it walk on four legs?', p: 'Do people often keep it as a pet?', g: 'Is it bigger than a dog?', c: 'Does it eat meat?', a: 'Is it found wild in Australia?', s: 'Does it have stripes or spots?', y: 'Is it a farm animal?', d: 'Can it be dangerous to people?' };
+  var ANI = [['dog', 'mqpc'], ['cat', 'mqpc'], ['horse', 'mqgy'], ['cow', 'mqgy'], ['sheep', 'mqgy'], ['pig', 'mqgy'], ['chicken', 'by'], ['duck', 'bwf'], ['rabbit', 'mqp'], ['goldfish', 'wp'], ['kangaroo', 'mga'], ['koala', 'mqa'], ['wombat', 'mqa'], ['emu', 'bga'], ['crocodile', 'rwqgcad'], ['snake', 'rcda'], ['lizard', 'rqa'], ['shark', 'wgcd'], ['whale', 'mwg'], ['dolphin', 'mwgc'], ['elephant', 'mqg'], ['lion', 'mqgcd'], ['tiger', 'mqgcds'], ['zebra', 'mqgs'], ['giraffe', 'mqgs'], ['monkey', 'mq'], ['bear', 'mqgcd'], ['wolf', 'mqgcd'], ['eagle', 'bfc'], ['parrot', 'bfpa'], ['penguin', 'bw'], ['butterfly', 'if'], ['bee', 'if'], ['spider', 'ida'], ['frog', 'w'], ['turtle', 'rwq'], ['platypus', 'mwa'], ['dingo', 'mqca'], ['magpie', 'bfa'], ['possum', 'mqa']];
+  async function hostTwenty(tok) {
+    var go = await ask(tok, 'Twenty questions! Think of an animal and I will try to guess it. Answer yes or no. Say yes when you are ready.');
+    if (!go || go === 'STOP') { return; }
+    var cand = ANI.slice(), asked = {}, n = 0;
+    while (alive(tok) && n < 20) {
+      var best = null, bs = 99;
+      Object.keys(AT).forEach(function (a) {
+        if (asked[a]) { return; }
+        var c = cand.filter(function (x) { return x[1].indexOf(a) > -1; }).length;
+        if (c === 0 || c === cand.length) { return; }
+        var s = Math.abs(cand.length / 2 - c); if (s < bs) { bs = s; best = a; }
+      });
+      if (!cand.length) { break; }
+      if (!best || cand.length === 1) {
+        var g = cand[0][0], r = await ask(tok, 'Is it ' + (/^[aeiou]/.test(g) ? 'an ' : 'a ') + g + '?'); n++;
+        if (!r || r === 'STOP') { return; }
+        if (yn(r) === true) { await sayP('Got it in ' + n + ' questions! I am a genius!'); return; }
+        cand.shift(); continue;
+      }
+      var a = await ask(tok, 'Question ' + (n + 1) + '. ' + AT[best]);
+      if (!a || a === 'STOP') { return; }
+      var v = yn(a);
+      if (v === undefined) { await sayP('Yes or no please.'); continue; }
+      n++; asked[best] = 1;
+      if (v === true) { cand = cand.filter(function (x) { return x[1].indexOf(best) > -1; }); }
+      else if (v === false) { cand = cand.filter(function (x) { return x[1].indexOf(best) < 0; }); }
+    }
+    if (alive(tok)) {
+      var w = await ask(tok, 'You beat me! What was it?');
+      if (w && w !== 'STOP') { await sayP('Ha! Well played. I will get it next time.'); }
+    }
+  }
+  async function hostMain(tok) {
+    await sayP('Welcome to Road Trip Showdown, your friendly voice game show host! Say stop at any time to end the game.');
+    while (alive(tok)) {
+      var r = await ask(tok, 'What shall we play? Trivia, would you rather, categories, alphabet, number plates, twenty questions, conversation starters, or ask Claude to host.');
+      if (!r || r === 'STOP') { break; }
+      var t = norm(r.join(' '));
+      if (/trivia|quiz/.test(t)) { await hostTrivia(tok); }
+      else if (/rather/.test(t)) { await hostDeck(tok, WYR, 'Would you rather! I read two choices, you pick one and tell me why. Say stop to finish.'); }
+      else if (/categor/.test(t)) { await hostCats(tok); }
+      else if (/alphabet/.test(t)) { await hostAlpha(tok); }
+      else if (/plate|number/.test(t)) { await hostPlates(tok); }
+      else if (/twenty|20|guess/.test(t)) { await hostTwenty(tok); }
+      else if (/starter|conversation|chat/.test(t)) { await hostDeck(tok, STARTERS, 'Conversation starters! I ask, you answer, and everyone chats. Say stop to finish.'); }
+      else if (/claude/.test(t)) { if (window.chuClaudeHost) { window.chuClaudeHost(); } show('Opening Claude as your game host\u2026'); return; }
+      else { await sayP('I can do trivia, would you rather, categories, alphabet, number plates, twenty questions, or conversation starters.'); }
+    }
+    if (alive(tok)) { show('Game over. Tap Start / restart to play again.'); }
+  }
+  function hostStart() {
+    stopHost(); var tok = ++hostRun;
+    if (!VA || !VA.voiceSpeak) { show('The voice host needs the Android app.'); return; }
+    show('Starting\u2026');
+    hostMain(tok).catch(function (e) { show('Voice host problem: ' + e); });
+  }
+
   // ---------- overlay ----------
   function menu() {
-    clearTimers(); body.textContent = ''; titleEl.textContent = 'GAMES'; backBtn.style.display = 'none';
-    body.appendChild(h('div', 'cg-dim', 'Made for passengers. Pick a game.'));
+    stopHost(); clearTimers(); body.textContent = ''; titleEl.textContent = 'PASSENGER GAMES'; backBtn.style.display = 'none';
+    body.appendChild(h('div', 'cg-dim', 'Touch games for passengers. Pick a game.'));
     var g = h('div', 'cg-grid');
     LIST.forEach(function (it) { g.appendChild(btn(it[1], function () { start(it[0], it[1]); })); });
     body.appendChild(g);
+    body.appendChild(btn('\u2039 Back to the voice host', function () { hostScreen(); hostStart(); }, 'on'));
   }
   function start(id, name) { clearTimers(); body.textContent = ''; titleEl.textContent = name.toUpperCase(); backBtn.style.display = ''; GAMES[id](body); }
+  function hostScreen() {
+    stopHost(); clearTimers(); body.textContent = ''; titleEl.textContent = 'VOICE HOST'; backBtn.style.display = 'none';
+    screenEl = h('div', 'cg-big', 'Just talk. The host does the rest.'); heardEl = h('div', 'cg-dim', '');
+    body.appendChild(screenEl); body.appendChild(heardEl);
+    var row = h('div', 'cg-row');
+    row.appendChild(btn('Start / restart', hostStart, 'on'));
+    row.appendChild(btn('Stop', function () { stopHost(); show('Stopped.'); }));
+    row.appendChild(btn('Passenger games', menu));
+    body.appendChild(row);
+  }
   function build() {
     var st = document.createElement('style'); st.textContent = CSS; document.head.appendChild(st);
     root = h('div'); root.id = 'chuGames';
@@ -4167,9 +4654,9 @@ GAMES_JS = r'''(function () {
     if (r && r.width > 0 && r.left > w / 2) { root.style.left = '10px'; root.style.right = (w - r.left + 10) + 'px'; }
     else if (r && r.width > 0) { root.style.right = '10px'; root.style.left = (r.right + 10) + 'px'; }
   }
-  function open() { if (!root) { build(); } place(); menu(); root.style.display = 'flex'; window.chuGamesOpen = true; }
-  function close() { clearTimers(); if (root) { root.style.display = 'none'; } window.chuGamesOpen = false; }
-  window.chuGames = { open: open, close: close, games: GAMES, count: LIST.length };
+  function open() { if (!root) { build(); } place(); root.style.display = 'flex'; window.chuGamesOpen = true; hostScreen(); hostStart(); }
+  function close() { stopHost(); clearTimers(); if (root) { root.style.display = 'none'; } window.chuGamesOpen = false; }
+  window.chuGames = { open: open, close: close, games: GAMES, count: LIST.length, host: { trivia: hostTrivia, twenty: hostTwenty, alpha: hostAlpha, plates: hostPlates, pick: pickOption, yn: yn, main: hostMain, start: hostStart, stop: stopHost } };
 })();
 '''
 
@@ -4237,7 +4724,7 @@ def patch_html(src, old, new):
 
 with open("index.html", encoding="utf-8") as f:
     html = f.read()
-html = patch_html(html, "var VER='Alpha 3.1'", "var VER='Alpha 4.2'")
+html = patch_html(html, "var VER='Alpha 3.1'", "var VER='Alpha 4.3'")
 BASIC_NEW = r"""g=grp(body,'LAYOUT',['layout']);secSelects(g);
       if(window.chuUI&&window.chuUI.apps){
         var HB={btn:btn,mk:mk,sel:sel,field:field,check:check,toast:toast,slider:slider,pick:pickApp};
@@ -4253,7 +4740,7 @@ BASIC_NEW = r"""g=grp(body,'LAYOUT',['layout']);secSelects(g);
 NEW_REGION = r"""{D}
       if(adv){
 {SIZES}{COLOURS}{FONTS}      }
-      if(window.chuUI&&window.chuUI.layout){g=grp(body,'LAYOUT');window.chuUI.layout(g,{btn:btn,mk:mk,sel:sel,field:field,check:check,toast:toast,slider:slider,pick:pickApp});}
+      if(window.chuUI&&window.chuUI.layout){g=grp(body,'LAYOUT');window.chuUI.layout(g,{btn:btn,mk:mk,sel:sel,field:field,check:check,toast:toast,slider:slider,pick:pickApp});g=grp(body,'INFORMATION WINDOWS');window.chuUI.infoWin(g,{btn:btn,mk:mk,sel:sel,field:field,check:check,toast:toast,slider:slider,pick:pickApp});}
       if(window.chuUI&&window.chuUI.apps){
         var HB={btn:btn,mk:mk,sel:sel,field:field,check:check,toast:toast,slider:slider,pick:pickApp};
         g=grp(body,'APPS & TASKBAR');window.chuUI.apps(g,HB);
@@ -4269,8 +4756,6 @@ NEW_REGION = r"""{D}
           g.appendChild(check('Keep the screen on while the dashboard is open',function(){return SET.awake;},function(v){SET.awake=v;if(v)keepAwake();else if(wl){try{wl.release();}catch(e){}}}));
           g.appendChild(check('Lock Settings while the car is moving',function(){return SET.lockon;},function(v){SET.lockon=v;}));
           g.appendChild(slider('Lock above (0 = never)',0,60,'km/h',function(){return SET.lockspd;},function(v){SET.lockspd=v;},10));
-          g.appendChild(btn('Reset trip distance',function(){S.trip=0;if(window.chuTripReset)window.chuTripReset();renderInfo();toast('Trip reset');}));
-          g=grp(body,'INFORMATION WINDOWS');window.chuUI.infoWin(g,HB);
 {BACKUP}          g=grp(body,'LOGS & DIAGNOSTICS');window.chuUI.logs(g,HB);
         }
       }
@@ -4321,7 +4806,7 @@ EXTRA_PATCHES = [
     (r"""maxspeed:'Top speed'};""", r"""maxspeed:'Top speed',slope:'Slope (pitch and roll)'};"""),
     (r"""else if(id==='triptime'){""", r"""else if(id==='slope'){c.appendChild(dv('v',window.chuTiltVal?window.chuTiltVal('pitch'):'--'));c.appendChild(dv('l2','pitch \u00b7 roll '+(window.chuTiltVal?window.chuTiltVal('roll'):'--')));}else if(id==='triptime'){"""),
     (r"""lay.forEach(function(id,n){g.appendChild(slider('Border, section '+(n+1),0,10,'px',function(){return SET.bw[n];},function(v){SET.bw[n]=v;},1));});""", r""""""),
-    (r"""function saveS(){try{localStorage.setItem('dash.set2',JSON.stringify(SET));}catch(e){}}""", r"""function saveS(){try{localStorage.setItem('dash.set2',JSON.stringify(SET));}catch(e){}}window.chuCtx={get:function(){return SET;},save:saveS,strip:function(){renderStrip();},media:function(){buildMedia();},icons:ICN,speed:function(){return S.speed;},place:function(){return pos;},render:function(){renderInfo();},trip:function(){return S.trip;},lay:function(){return lay;},setLay:function(a){lay=a;saveL();apply();}};"""),
+    (r"""function saveS(){try{localStorage.setItem('dash.set2',JSON.stringify(SET));}catch(e){}}""", r"""function saveS(){try{localStorage.setItem('dash.set2',JSON.stringify(SET));}catch(e){}}window.chuCtx={get:function(){return SET;},save:saveS,strip:function(){renderStrip();},media:function(){buildMedia();},icons:ICN,speed:function(){return S.speed;},place:function(){return pos;},render:function(){renderInfo();},pis:function(id){return pis[id]||0;},resetTrip:function(){S.trip=0;renderInfo();},trip:function(){return S.trip;},lay:function(){return lay;},setLay:function(a){lay=a;saveL();apply();}};"""),
     (r"""function(v){SET.th=v;},28));""", r"""function(v){SET.th=v;},20));"""),
 ]
 for _o, _n in EXTRA_PATCHES:
